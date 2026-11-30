@@ -1,0 +1,143 @@
+/**
+ * Pricing engine: pure functions, no React, no I/O.
+ *
+ * (design, materials, pricing config) -> structured Estimate
+ *
+ * Model (every charge appears exactly once):
+ *   Material      net area x material supply rate          (supply only)
+ *   Waste         net area x waste % x material supply rate (extra slab to buy)
+ *   Fabrication   net area x fabrication rate              (cutting, polishing,
+ *                                                           seams, standard eased edge)
+ *   Edge profiles exposed edge length x profile rate       (wall edges are never
+ *                                                           charged; a 0-rate profile
+ *                                                           is "included" in fabrication)
+ *   Cutouts       quantity x per-type rate
+ *   Optional      flat or per-sq-ft charges the salesperson switched on
+ *                 (installation, template, delivery, ...)
+ *   Tax           subtotal x tax rate
+ *
+ * Assumptions:
+ *   - Area is the gross outline area; cutouts are NOT deducted (the removed
+ *     stone is not resold, and fabrication still handles the full piece).
+ *   - Quantities are rounded to 2 decimals *before* multiplying, so every line
+ *     reads quantity x rate = amount exactly. Amounts are rounded to cents and
+ *     the subtotal is the sum of the rounded line amounts.
+ *   - Seams, slab sizes/yield and inside-corner radii are not modelled.
+ */
+import type {
+  Estimate,
+  LineItem,
+  Material,
+  PricingConfig,
+  QuoteDesign,
+} from '../domain/types';
+import { getAreaSqFt, getEdges } from '../geometry/layout';
+
+export interface PricingContext {
+  config: PricingConfig;
+  materials: Material[];
+}
+
+export type PricingInput = Pick<QuoteDesign, 'layout' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds'>;
+
+export const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+const round2 = roundMoney;
+
+export function calculateEstimate(input: PricingInput, { config, materials }: PricingContext): Estimate {
+  const issues: string[] = [];
+  const items: LineItem[] = [];
+
+  const areaSqFt = round2(getAreaSqFt(input.layout));
+  const material = materials.find((m) => m.id === input.materialId);
+  if (!material) issues.push(`Unknown material "${input.materialId}". Material cost is not included.`);
+
+  // Material (supply only)
+  if (material) {
+    items.push(line('material', 'material', `${material.name} slab`, areaSqFt, 'sqft', material.ratePerSqFt, {
+      detail: 'Supply only. Fabrication and installation are charged separately below.',
+    }));
+    // Waste
+    const wasteSqFt = round2((areaSqFt * config.wastePercent) / 100);
+    if (wasteSqFt > 0) {
+      items.push(line('waste', 'waste', 'Material waste allowance', wasteSqFt, 'sqft', material.ratePerSqFt, {
+        detail: `${config.wastePercent}% of ${areaSqFt} sq ft for cut-offs and breakage`,
+      }));
+    }
+  }
+
+  // Fabrication
+  items.push(line('fabrication', 'fabrication', 'Fabrication', areaSqFt, 'sqft', config.fabricationRatePerSqFt, {
+    detail: 'Cutting, polishing, seams and standard eased edge',
+  }));
+
+  // Edge profiles: only exposed edges count.
+  const exposedByProfile = new Map<string, { inches: number; labels: string[] }>();
+  let exposedInches = 0;
+  for (const edge of getEdges(input.layout)) {
+    const chosen = input.edges.find((e) => e.edgeId === edge.id);
+    const condition = chosen?.condition ?? (edge.wallByDefault ? 'wall' : 'exposed');
+    if (condition !== 'exposed') continue;
+    const profileId = chosen?.profileId ?? config.defaultEdgeProfileId;
+    const entry = exposedByProfile.get(profileId) ?? { inches: 0, labels: [] };
+    entry.inches += edge.length;
+    entry.labels.push(edge.label);
+    exposedByProfile.set(profileId, entry);
+    exposedInches += edge.length;
+  }
+  for (const profile of config.edgeProfiles) {
+    const entry = exposedByProfile.get(profile.id);
+    if (!entry) continue;
+    items.push(line(`edge:${profile.id}`, 'edge', `${profile.name} edge`, round2(entry.inches / 12), 'lf', profile.ratePerLinearFoot, {
+      detail: entry.labels.join(', '),
+      included: profile.ratePerLinearFoot === 0,
+    }));
+  }
+  for (const profileId of exposedByProfile.keys()) {
+    if (!config.edgeProfiles.some((p) => p.id === profileId)) issues.push(`Unknown edge profile "${profileId}". It is not priced.`);
+  }
+
+  // Cutouts, grouped by type.
+  for (const type of config.cutoutTypes) {
+    const count = input.cutouts.filter((c) => c.typeId === type.id).length;
+    if (count > 0) items.push(line(`cutout:${type.id}`, 'cutout', type.name, count, 'each', type.ratePerUnit));
+  }
+  for (const typeId of new Set(input.cutouts.map((c) => c.typeId))) {
+    if (!config.cutoutTypes.some((t) => t.id === typeId)) issues.push(`Unknown cutout type "${typeId}". It is not priced.`);
+  }
+
+  // Optional charges the salesperson switched on.
+  for (const charge of config.optionalCharges) {
+    if (!input.enabledChargeIds.includes(charge.id)) continue;
+    items.push(
+      charge.basis === 'flat'
+        ? line(`charge:${charge.id}`, 'charge', charge.name, 1, 'flat', charge.rate)
+        : line(`charge:${charge.id}`, 'charge', charge.name, areaSqFt, 'sqft', charge.rate),
+    );
+  }
+
+  const subtotal = round2(items.reduce((sum, item) => sum + item.amount, 0));
+  const tax = round2((subtotal * config.taxRatePercent) / 100);
+  return {
+    currency: config.currency,
+    areaSqFt,
+    exposedEdgeLinearFeet: round2(exposedInches / 12),
+    items,
+    subtotal,
+    taxRatePercent: config.taxRatePercent,
+    tax,
+    total: round2(subtotal + tax),
+    issues,
+  };
+}
+
+function line(
+  id: string,
+  category: LineItem['category'],
+  label: string,
+  quantity: number,
+  unit: LineItem['unit'],
+  rate: number,
+  extra: Partial<Pick<LineItem, 'detail' | 'included'>> = {},
+): LineItem {
+  return { id, category, label, quantity, unit, rate, amount: round2(quantity * rate), ...extra };
+}
