@@ -4,9 +4,9 @@
  * future HTTP quote service) is a one-line change in `index.ts`.
  *
  *   UI components -> hooks / state -> Services (these interfaces)
- *                                        |- catalog: mock now, HTTP later
- *                                        |- jobs:    HTTP (existing /api/jobs)
- *                                        '- quotes:  local persistence now, HTTP later
+ *                                        |- catalog: mock, or HTTP (/api/materials, /api/pricing-config)
+ *                                        |- jobs:    local, or HTTP (/api/jobs)
+ *                                        '- quotes:  local, or HTTP (/api/quotes)
  */
 import type { Job, NewJob } from '../api';
 import type { Material, PricingConfig, Quote } from '../domain/types';
@@ -27,7 +27,7 @@ export interface JobService {
 
 /**
  * Quotes: the drawing, choices and calculated estimate for a job.
- * The backend does not store these yet, so the current implementation is local.
+ * The HTTP implementation persists them in the backend, which recalculates the estimate on save.
  */
 export interface QuoteService {
   listQuotes(): Promise<Quote[]>;

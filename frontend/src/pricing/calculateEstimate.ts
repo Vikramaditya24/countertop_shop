@@ -5,7 +5,9 @@
  *
  * Model (every charge appears exactly once):
  *   Material      net area x material supply rate          (supply only)
- *   Waste         net area x waste % x material supply rate (extra slab to buy)
+ *   Waste         net area x waste % x material supply rate (extra slab to buy).
+ *                 The % is the quote's override, else the config default. It is an
+ *                 estimated allowance, not an actual slab-yield calculation.
  *   Fabrication   net area x fabrication rate              (cutting, polishing,
  *                                                           seams, standard eased edge)
  *   Edge profiles exposed edge length x profile rate       (wall edges are never
@@ -38,7 +40,7 @@ export interface PricingContext {
   materials: Material[];
 }
 
-export type PricingInput = Pick<QuoteDesign, 'layout' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds'>;
+export type PricingInput = Pick<QuoteDesign, 'layout' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds' | 'wastePercentOverride'>;
 
 export const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round2 = roundMoney;
@@ -48,6 +50,11 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
   const items: LineItem[] = [];
 
   const areaSqFt = round2(getAreaSqFt(input.layout));
+  let wastePercent = config.wastePercent;
+  if (input.wastePercentOverride !== undefined) {
+    if (Number.isFinite(input.wastePercentOverride) && input.wastePercentOverride >= 0) wastePercent = input.wastePercentOverride;
+    else issues.push(`Invalid waste percentage. Using the default ${config.wastePercent}%.`);
+  }
   const material = materials.find((m) => m.id === input.materialId);
   if (!material) issues.push(`Unknown material "${input.materialId}". Material cost is not included.`);
 
@@ -57,10 +64,10 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
       detail: 'Supply only. Fabrication and installation are charged separately below.',
     }));
     // Waste
-    const wasteSqFt = round2((areaSqFt * config.wastePercent) / 100);
+    const wasteSqFt = round2((areaSqFt * wastePercent) / 100);
     if (wasteSqFt > 0) {
-      items.push(line('waste', 'waste', 'Material waste allowance', wasteSqFt, 'sqft', material.ratePerSqFt, {
-        detail: `${config.wastePercent}% of ${areaSqFt} sq ft for cut-offs and breakage`,
+      items.push(line('waste', 'waste', 'Estimated waste allowance', wasteSqFt, 'sqft', material.ratePerSqFt, {
+        detail: `${wastePercent}% of ${areaSqFt} sq ft for cut-offs and breakage. An estimate, not actual slab yield.`,
       }));
     }
   }
@@ -120,6 +127,7 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
   return {
     currency: config.currency,
     areaSqFt,
+    wastePercent,
     exposedEdgeLinearFeet: round2(exposedInches / 12),
     items,
     subtotal,

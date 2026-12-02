@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useReducer, useRef } from 'react';
-import type { DimensionKey, EdgeConfig, PricingConfig, QuoteDesign, ShapeType } from '../domain/types';
+import type { DimensionKey, EdgeConfig, Placement, PricingConfig, QuoteDesign, ShapeType } from '../domain/types';
 import * as ops from './designOperations';
 
 interface History {
@@ -63,6 +63,9 @@ export function useQuoteEditor(initial: QuoteDesign, config: PricingConfig) {
   const actions = useMemo(
     () => ({
       setShape: (shape: ShapeType) => edit((d) => ops.changeShape(d, shape, config)),
+      setPlacement: (placement: Placement) => edit((d) => ops.setPlacement(d, placement, config)),
+      /** null resets to the pricing config default. */
+      setWastePercent: (percent: number | null) => edit((d) => ops.setWastePercent(d, percent, config), 'waste'),
       setDimension: (key: DimensionKey, value: number) => edit((d) => ops.withDimension(d, key, value), `dim:${key}`),
       setMirrored: (mirrored: boolean) => edit((d) => ops.setMirrored(d, mirrored)),
       setMaterial: (materialId: string) => edit((d) => ({ ...d, materialId })),

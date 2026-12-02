@@ -94,7 +94,7 @@
 .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
 .input-unit { position: relative; }
 .input-unit span { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 12px; pointer-events: none; }
-input[type='text'], select, textarea {
+input[type='text'], input[type='search'], select, textarea {
   width: 100%; padding: 6px 8px; border: 1px solid #bcc3c7; border-radius: var(--radius); background: #fff; min-width: 0;
 }
 .input-unit input { padding-right: 26px; font-variant-numeric: tabular-nums; }
@@ -211,3 +211,30 @@ select:disabled { background: #eef0f1; color: var(--muted); }
   .edge-hit { display: none; }
   .cutout-ring { display: none; }
 }
+
+/* ---------- Material search, thumbnails, waste ---------- */
+.search { position: relative; }
+.search svg { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+.search input { padding-left: 30px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid #bcc3c7; border-radius: 999px; background: #fff; color: var(--ink-2); cursor: pointer; font-size: 12.5px; }
+.chip:hover { border-color: #8f999f; }
+.chip.active { background: var(--accent-wash); border-color: var(--accent); color: var(--accent-strong); font-weight: 600; }
+.dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid rgba(0, 0, 0, 0.25); display: inline-block; }
+.dot-white { background: #f4f3f0; } .dot-beige { background: #d8ccb6; } .dot-grey { background: #aeb3b5; }
+.dot-black { background: #2c3033; } .dot-brown { background: #8a6a4f; } .dot-blue { background: #6f8fb0; } .dot-green { background: #7b9a84; }
+
+.material-list { max-height: 340px; overflow-y: auto; padding: 1px; }
+.material { grid-template-columns: 44px 1fr auto; }
+.thumb { display: block; border-radius: 5px; border: 1px solid rgba(0, 0, 0, 0.2); background-color: var(--stone); flex: none; object-fit: cover; }
+.thumb.speckled {
+  background-image: radial-gradient(rgba(0, 0, 0, 0.3) 0.9px, transparent 1.3px), radial-gradient(rgba(255, 255, 255, 0.6) 0.9px, transparent 1.3px);
+  background-size: 6px 6px, 9px 9px; background-position: 0 0, 3px 4px;
+}
+.thumb.veined {
+  background-image:
+    linear-gradient(115deg, transparent 36%, rgba(0, 0, 0, 0.18) 37.5%, transparent 39.5%, transparent 60%, rgba(0, 0, 0, 0.11) 61%, transparent 62.5%),
+    linear-gradient(62deg, transparent 18%, rgba(0, 0, 0, 0.09) 19.5%, transparent 22%, transparent 78%, rgba(255, 255, 255, 0.4) 79%, transparent 81%);
+}
+.waste { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: end; margin-top: 4px; }
+.waste .btn { white-space: nowrap; }

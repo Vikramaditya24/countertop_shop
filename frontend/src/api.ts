@@ -7,7 +7,14 @@ export interface Job {
 
 export type NewJob = Pick<Job, 'customerName' | 'material'>;
 
-async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+/** An HTTP failure. `status` lets callers treat 404 as "not there yet" instead of an error. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
@@ -16,9 +23,19 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   if (!response.ok) {
     const problem = await response.json().catch(() => null);
     const reasons = problem?.errors ? Object.values(problem.errors).flat().join(' ') : '';
-    throw new Error(reasons || `Request failed (${response.status})`);
+    throw new ApiError(reasons || problem?.detail || `Request failed (${response.status})`, response.status);
   }
-  return response.json();
+  return response.status === 204 ? (undefined as T) : response.json();
+}
+
+/** Like `request`, but a 404 becomes null. */
+export async function requestOrNull<T>(path: string): Promise<T | null> {
+  try {
+    return await request<T>(path);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 export const getJobs = () => request<Job[]>('/api/jobs');

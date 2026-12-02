@@ -98,6 +98,29 @@ describe('calculateEstimate', () => {
     expect(item(est, 'material')).toBeUndefined();
   });
 
+  it('uses the config waste % by default and records it on the estimate', () => {
+    const est = calculateEstimate(base, ctx);
+    expect(est.wastePercent).toBe(15);
+    expect(item(est, 'waste')?.label).toMatch(/estimated waste/i);
+    expect(item(est, 'waste')?.detail).toMatch(/not actual slab yield/i);
+  });
+
+  it('applies a per-quote waste override and keeps the totals consistent', () => {
+    const est = calculateEstimate({ ...base, wastePercentOverride: 25 }, ctx);
+    expect(est.wastePercent).toBe(25);
+    expect(item(est, 'waste')).toMatchObject({ quantity: 4, rate: 58, amount: 232 });
+    expect(est.subtotal).toBe(928 + 232 + 448);
+  });
+
+  it('allows 0% waste (no waste line) and ignores invalid overrides', () => {
+    const none = calculateEstimate({ ...base, wastePercentOverride: 0 }, ctx);
+    expect(none.wastePercent).toBe(0);
+    expect(item(none, 'waste')).toBeUndefined();
+    const bad = calculateEstimate({ ...base, wastePercentOverride: -5 }, ctx);
+    expect(bad.wastePercent).toBe(15);
+    expect(bad.issues.join(' ')).toMatch(/waste/i);
+  });
+
   it('responds to a changed rate in the config', () => {
     const config: PricingConfig = { ...EXAMPLE_PRICING, wastePercent: 0, taxRatePercent: 0, fabricationRatePerSqFt: 0 };
     const est = calculateEstimate(base, { config, materials: EXAMPLE_MATERIALS });

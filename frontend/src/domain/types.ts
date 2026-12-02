@@ -85,8 +85,14 @@ export interface Cutout {
 }
 
 /** Everything the salesperson chooses. This is the input to the pricing engine. */
+/** "island" is freestanding: all perimeter edges start finished instead of against a wall. */
+export type Placement = 'against-walls' | 'island';
+
 export interface QuoteDesign {
   layout: Layout;
+  placement: Placement;
+  /** Per-quote override of the config's waste %. Absent means "use the default". */
+  wastePercentOverride?: number;
   materialId: string;
   edges: EdgeConfig[];
   cutouts: Cutout[];
@@ -97,14 +103,24 @@ export interface QuoteDesign {
 
 // ---------- Catalog / pricing configuration ----------
 
+export type ColorFamily = 'white' | 'beige' | 'grey' | 'black' | 'brown' | 'blue' | 'green';
+/** Placeholder look for a material thumbnail when there is no slab photo. */
+export type MaterialPattern = 'solid' | 'speckled' | 'veined';
+
 export interface Material {
   id: string;
   name: string;
+  /** Material family, e.g. Quartz, Granite. */
+  type: string;
+  colorFamily: ColorFamily;
   description: string;
   /** Supply-only price per square foot. Excludes fabrication and installation. */
   ratePerSqFt: number;
-  /** Display colour used when drawing the countertop. */
+  /** Display colour used for the thumbnail and the countertop fill. */
   swatch: string;
+  pattern: MaterialPattern;
+  /** Optional slab photo URL. When absent a swatch + pattern placeholder is drawn. */
+  imageUrl?: string;
 }
 
 export interface EdgeProfile {
@@ -173,6 +189,8 @@ export interface LineItem {
 export interface Estimate {
   currency: 'USD';
   areaSqFt: number;
+  /** Waste % actually applied (the quote's override or the config default). */
+  wastePercent: number;
   exposedEdgeLinearFeet: number;
   items: LineItem[];
   subtotal: number;

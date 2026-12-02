@@ -162,8 +162,13 @@ export function Workspace({ job, materials, config, initial }: Props) {
       </div>
 
       <aside className="panel panel-config" aria-label="Configuration">
-        <ShapeSection layout={design.layout} onShape={handleShape} onDimension={handleDimension} onMirrored={actions.setMirrored} />
-        <MaterialSection materials={materials} config={config} selectedId={design.materialId} onSelect={actions.setMaterial} />
+        <ShapeSection layout={design.layout} placement={design.placement} onPlacement={actions.setPlacement} onShape={handleShape} onDimension={handleDimension} onMirrored={actions.setMirrored} />
+        <MaterialSection materials={materials} config={config} selectedId={design.materialId}
+          onSelect={actions.setMaterial}
+          wastePercent={estimate.wastePercent}
+          wasteOverridden={design.wastePercentOverride !== undefined}
+          onWaste={actions.setWastePercent}
+        />
         <EdgesSection
           edges={edgeGeometry}
           configs={design.edges}

@@ -1,4 +1,4 @@
-import type { DimensionKey, Layout, ShapeType } from '../../domain/types';
+import type { DimensionKey, Layout, Placement, ShapeType } from '../../domain/types';
 import { DIMENSION_FIELDS, SHAPE_LABELS, getDimension, setDimension } from '../../geometry/layout';
 import { validateLayout } from '../../geometry/validation';
 import { NumberField } from '../ui/NumberField';
@@ -7,6 +7,8 @@ import { ShapeGlyph } from '../ui/ShapeGlyph';
 
 interface Props {
   layout: Layout;
+  placement: Placement;
+  onPlacement: (placement: Placement) => void;
   onShape: (shape: ShapeType) => void;
   onDimension: (key: DimensionKey, value: number) => void;
   onMirrored: (mirrored: boolean) => void;
@@ -18,7 +20,7 @@ export function dimensionInputId(key: DimensionKey) {
   return `dim-${key}`;
 }
 
-export function ShapeSection({ layout, onShape, onDimension, onMirrored }: Props) {
+export function ShapeSection({ layout, placement, onPlacement, onShape, onDimension, onMirrored }: Props) {
   const validate = (key: DimensionKey) => (value: number) => {
     const issues = validateLayout(setDimension(layout, key, value));
     return (issues.find((i) => i.fields.includes(key)) ?? issues[0])?.message ?? null;
@@ -40,6 +42,12 @@ export function ShapeSection({ layout, onShape, onDimension, onMirrored }: Props
           </button>
         ))}
       </div>
+
+      <div className="segmented small" role="radiogroup" aria-label="Placement">
+        <button type="button" role="radio" aria-checked={placement === 'against-walls'} className={placement === 'against-walls' ? 'active' : ''} onClick={() => onPlacement('against-walls')}>Against walls</button>
+        <button type="button" role="radio" aria-checked={placement === 'island'} className={placement === 'island' ? 'active' : ''} onClick={() => onPlacement('island')}>Island</button>
+      </div>
+      {placement === 'island' && <p className="hint">Freestanding: every edge starts as finished. You can still mark any edge as Wall.</p>}
 
       <div className="field-grid">
         {DIMENSION_FIELDS[layout.shape].map((field) => (

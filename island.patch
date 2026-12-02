@@ -1,0 +1,3185 @@
+
+--- a/backend/CounterQuote.Api/Controllers/EstimatesController.cs	2026-12-01 09:36:08.000000000 +0000
++++ b/backend/CounterQuote.Api/Controllers/EstimatesController.cs	2026-12-01 14:53:51.170554040 +0000
+@@ -30,6 +30,7 @@
+             Pricing = new PricingRef { ConfigId = config.Id, ConfigVersion = config.Version },
+             LayoutIssues = check.LayoutIssues,
+             CutoutProblems = check.CutoutProblems,
++            IslandProblem = check.IslandProblem,
+         };
+         if (check.LayoutValid)
+             result.Estimate = PricingEngine.Calculate(design, config, materials);
+
+--- a/backend/CounterQuote.Api/Data/Mapping.cs	2026-12-01 09:35:14.000000000 +0000
++++ b/backend/CounterQuote.Api/Data/Mapping.cs	2026-12-01 14:53:51.170286777 +0000
+@@ -71,6 +71,7 @@
+         CreatedAt = r.CreatedAt,
+         UpdatedAt = r.UpdatedAt,
+         Layout = StoredJson.Read<Layout>(r.LayoutJson),
++        Island = r.IslandJson is null ? null : StoredJson.Read<IslandPiece>(r.IslandJson),
+         Placement = r.Placement,
+         WastePercentOverride = r.WastePercentOverride,
+         MaterialId = r.MaterialId,
+@@ -87,6 +88,7 @@
+     {
+         r.Shape = design.Layout.Shape;
+         r.Placement = design.Placement;
++        r.IslandJson = design.Island is null ? null : StoredJson.Write(design.Island);
+         r.WastePercentOverride = design.WastePercentOverride;
+         r.MaterialId = design.MaterialId;
+         r.Notes = design.Notes;
+
+--- a/backend/CounterQuote.Api/Domain/DesignValidation.cs	2026-12-01 09:36:49.000000000 +0000
++++ b/backend/CounterQuote.Api/Domain/DesignValidation.cs	2026-12-02 07:06:55.902558454 +0000
+@@ -13,6 +13,8 @@
+     public Dictionary<string, List<string>> Errors { get; } = new();
+     public List<LayoutIssue> LayoutIssues { get; } = [];
+     public List<CutoutProblemItem> CutoutProblems { get; } = [];
++    /// <summary>"overlap" when the island covers part of the counter. A warning, like <see cref="CutoutProblems"/>.</summary>
++    public string? IslandProblem { get; set; }
+ 
+     /// <summary>True when the layout is a well-formed, in-range shape that can be priced.</summary>
+     public bool LayoutValid { get; set; }
+@@ -36,6 +38,8 @@
+     public const int MaxCutouts = 200;
+     public const int MaxCharges = 100;
+     public const int MaxNotesLength = 5000;
++    /// <summary>The island's position must stay within this many inches of the counter's back-left corner.</summary>
++    public const double MaxIslandOffset = 600;
+ 
+     public static DesignCheck Check(QuoteDesign design, PricingConfig config, IReadOnlyList<Material> materials)
+     {
+@@ -54,9 +58,38 @@
+             check.LayoutIssues.Add(issue);
+             check.Add($"layout.{issue.Fields[0]}", issue.Message);
+         }
+-        check.LayoutValid = check.LayoutIssues.Count == 0;
++        bool mainLayoutValid = check.LayoutIssues.Count == 0;
+         bool shapeKnown = Shapes.All.Contains(design.Layout.Shape);
+ 
++        // ----- island (optional separate piece) -----
++        bool islandUsable = true;
++        if (design.Island is { } island)
++        {
++            islandUsable = false;
++            if (island.Layout is null) check.Add("island.layout", "Island layout is required.");
++            else if (island.Layout.Shape != Shapes.Rectangle) check.Add("island.layout.shape", "The island must be a rectangle.");
++            else
++            {
++                List<LayoutIssue> islandIssues = GeometryValidation.ValidateLayout(island.Layout);
++                foreach (LayoutIssue issue in islandIssues)
++                {
++                    check.LayoutIssues.Add(new LayoutIssue(issue.Fields.Select(f => $"island.{f}").ToArray(), issue.Message));
++                    check.Add($"island.layout.{issue.Fields[0]}", issue.Message);
++                }
++                islandUsable = islandIssues.Count == 0;
++            }
++            if (!double.IsFinite(island.X) || !double.IsFinite(island.Y))
++            {
++                check.Add("island.position", "Island position must be numbers.");
++                islandUsable = false;
++            }
++            else if (island.Y < 0 || Math.Abs(island.X) > MaxIslandOffset || island.Y > MaxIslandOffset)
++                check.Add("island.position", $"Island position must be within {MaxIslandOffset} in of the counter, and not behind its back wall.");
++            if (island.Layout is not null)
++                CheckEdges(check, "island.edges", island.Edges, Shapes.Rectangle, true, config);
++        }
++        check.LayoutValid = mainLayoutValid && islandUsable;
++
+         // ----- scalars -----
+         if (!Placements.All.Contains(design.Placement))
+             check.Add("placement", $"Placement must be one of: {string.Join(", ", Placements.All)}.");
+@@ -68,29 +101,7 @@
+             check.Add("materialId", $"Unknown material \"{design.MaterialId}\".");
+ 
+         // ----- edges -----
+-        if (design.Edges.Count > MaxEdges)
+-            check.Add("edges", $"At most {MaxEdges} edges are allowed.");
+-        else
+-        {
+-            HashSet<string>? knownEdgeIds = shapeKnown
+-                ? Geometry.GetEdgeDefinitions(design.Layout.Shape).Select(d => d.Id).ToHashSet()
+-                : null;
+-            var seenEdges = new HashSet<string>();
+-            for (int i = 0; i < design.Edges.Count; i++)
+-            {
+-                EdgeConfig? edge = design.Edges[i];
+-                string key = $"edges[{i}]";
+-                if (edge is null) { check.Add(key, "Edge is required."); continue; }
+-                if (knownEdgeIds is not null && !knownEdgeIds.Contains(edge.EdgeId ?? ""))
+-                    check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" does not exist on a {design.Layout.Shape} layout.");
+-                else if (!seenEdges.Add(edge.EdgeId ?? ""))
+-                    check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" is listed more than once.");
+-                if (!EdgeConditions.All.Contains(edge.Condition))
+-                    check.Add($"{key}.condition", $"Edge condition must be one of: {string.Join(", ", EdgeConditions.All)}.");
+-                if (!config.EdgeProfiles.Any(p => p.Id == edge.ProfileId))
+-                    check.Add($"{key}.profileId", $"Unknown edge profile \"{edge.ProfileId}\".");
+-            }
+-        }
++        CheckEdges(check, "edges", design.Edges, design.Layout.Shape, shapeKnown, config);
+ 
+         // ----- cutouts -----
+         bool cutoutsUsable = design.Cutouts.Count <= MaxCutouts;
+@@ -105,6 +116,10 @@
+                 if (cutout is null) { check.Add(key, "Cutout is required."); cutoutsUsable = false; continue; }
+                 if (string.IsNullOrWhiteSpace(cutout.Id)) check.Add($"{key}.id", "Cutout id is required.");
+                 else if (!seenCutouts.Add(cutout.Id)) check.Add($"{key}.id", $"Cutout id \"{cutout.Id}\" is used more than once.");
++                if (cutout.Piece is not null && !PieceIds.All.Contains(cutout.Piece))
++                    check.Add($"{key}.piece", $"Piece must be one of: {string.Join(", ", PieceIds.All)}.");
++                else if (cutout.Piece == PieceIds.Island && design.Island is null)
++                    check.Add($"{key}.piece", "The cutout is on the island, but the quote has no island.");
+                 if (!config.CutoutTypes.Any(t => t.Id == cutout.TypeId))
+                     check.Add($"{key}.typeId", $"Unknown cutout type \"{cutout.TypeId}\".");
+                 if (!double.IsFinite(cutout.X) || !double.IsFinite(cutout.Y))
+@@ -122,20 +137,55 @@
+                 if (!config.OptionalCharges.Any(c => c.Id == chargeId))
+                     check.Add("enabledChargeIds", $"Unknown optional charge \"{chargeId}\".");
+ 
+-        // ----- cutout placement (warnings) -----
+-        // Only meaningful on a valid layout and well-formed cutouts, and never blocks saving.
++        // ----- placement (warnings) -----
++        // Only meaningful on valid layouts and well-formed cutouts, and never blocks saving.
++        // Each cutout is checked against the piece it sits on, in that piece's own coordinates.
+         if (check.LayoutValid && cutoutsUsable
+             && design.Cutouts.All(c => double.IsFinite(c.X) && double.IsFinite(c.Y) && double.IsFinite(c.Width) && double.IsFinite(c.Depth)))
+         {
+-            foreach (Cutout cutout in design.Cutouts)
++            foreach (Piece piece in Pieces.GetPieces(design))
+             {
+-                string? problem = GeometryValidation.GetCutoutProblem(cutout, design.Layout, design.Cutouts);
+-                if (problem is not null) check.CutoutProblems.Add(new CutoutProblemItem(cutout.Id, problem));
++                List<Cutout> here = Pieces.CutoutsOnPiece(design.Cutouts, piece.Id);
++                foreach (Cutout cutout in here)
++                {
++                    string? problem = GeometryValidation.GetCutoutProblem(cutout, piece.Layout, here);
++                    if (problem is not null) check.CutoutProblems.Add(new CutoutProblemItem(cutout.Id, problem));
++                }
+             }
+         }
++        if (check.LayoutValid && design.Island is not null && Pieces.IslandOverlapsCounter(design))
++            check.IslandProblem = IslandProblems.Overlap;
+         return check;
+     }
+ 
++    /// <summary>Checks one piece's edge list: known ids for its shape, no duplicates, valid condition and profile.</summary>
++    private static void CheckEdges(DesignCheck check, string path, List<EdgeConfig> edges, string shape, bool shapeKnown, PricingConfig config)
++    {
++        if (edges.Count > MaxEdges)
++        {
++            check.Add(path, $"At most {MaxEdges} edges are allowed.");
++            return;
++        }
++        HashSet<string>? knownEdgeIds = shapeKnown
++            ? Geometry.GetEdgeDefinitions(shape).Select(d => d.Id).ToHashSet()
++            : null;
++        var seenEdges = new HashSet<string>();
++        for (int i = 0; i < edges.Count; i++)
++        {
++            EdgeConfig? edge = edges[i];
++            string key = $"{path}[{i}]";
++            if (edge is null) { check.Add(key, "Edge is required."); continue; }
++            if (knownEdgeIds is not null && !knownEdgeIds.Contains(edge.EdgeId ?? ""))
++                check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" does not exist on a {shape} layout.");
++            else if (!seenEdges.Add(edge.EdgeId ?? ""))
++                check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" is listed more than once.");
++            if (!EdgeConditions.All.Contains(edge.Condition))
++                check.Add($"{key}.condition", $"Edge condition must be one of: {string.Join(", ", EdgeConditions.All)}.");
++            if (!config.EdgeProfiles.Any(p => p.Id == edge.ProfileId))
++                check.Add($"{key}.profileId", $"Unknown edge profile \"{edge.ProfileId}\".");
++        }
++    }
++
+     /// <summary>
+     /// Replaces explicit JSON nulls (a null list, a null entry, a null id) with empty values so the
+     /// checks and the pricing engine never hit a NullReferenceException on malformed input.
+@@ -156,6 +206,16 @@
+             cutout.Id ??= "";
+             cutout.TypeId ??= "";
+         }
++        if (design.Island is { } island)
++        {
++            island.Edges = (island.Edges ?? new List<EdgeConfig>()).Where(e => e is not null).ToList();
++            foreach (EdgeConfig edge in island.Edges)
++            {
++                edge.EdgeId ??= "";
++                edge.Condition ??= "";
++                edge.ProfileId ??= "";
++            }
++        }
+         design.Notes ??= "";
+         design.MaterialId ??= "";
+         design.Placement ??= "";
+
+--- a/backend/CounterQuote.Api/Domain/Models.cs	2026-12-01 09:34:47.000000000 +0000
++++ b/backend/CounterQuote.Api/Domain/Models.cs	2026-12-01 14:53:51.169288351 +0000
+@@ -13,6 +13,17 @@
+     public static readonly string[] All = [Rectangle, LShape, UShape];
+ }
+ 
++public static class PieceIds
++{
++    public const string Main = "main";
++    public const string Island = "island";
++    public static readonly string[] All = [Main, Island];
++}
++
++/// <summary>
++/// Legacy. The frontend no longer sends a placement (an island is now a separate piece, see
++/// <see cref="IslandPiece"/>). Kept only so existing rows and clients keep working.
++/// </summary>
+ public static class Placements
+ {
+     public const string AgainstWalls = "against-walls";
+@@ -54,10 +65,12 @@
+     public string ProfileId { get; set; } = "";
+ }
+ 
+-/// <summary>A hole positioned by its center in layout coordinates.</summary>
++/// <summary>A hole positioned by its center in the coordinates of the piece it sits on.</summary>
+ public class Cutout
+ {
+     public string Id { get; set; } = "";
++    /// <summary>"main" or "island". Null (older quotes) means the main counter.</summary>
++    public string? Piece { get; set; }
+     public string TypeId { get; set; } = "";
+     public double X { get; set; }
+     public double Y { get; set; }
+@@ -65,10 +78,26 @@
+     public double Depth { get; set; }
+ }
+ 
++/// <summary>
++/// A separate, freestanding countertop (e.g. a kitchen island) next to the main counter. Always a
++/// rectangle. X/Y place its back-left corner in the main counter's coordinates (origin = the main
++/// counter's back-left corner, y grows away from the back wall). It has its own edges and cutouts.
++/// </summary>
++public class IslandPiece
++{
++    public Layout Layout { get; set; } = new();
++    public double X { get; set; }
++    public double Y { get; set; }
++    public List<EdgeConfig> Edges { get; set; } = [];
++}
++
+ /// <summary>Everything the salesperson chooses; the input to the pricing engine.</summary>
+ public class QuoteDesign
+ {
+     public Layout Layout { get; set; } = new();
++    /// <summary>Optional separate island counter. Null means the quote has only the main counter.</summary>
++    public IslandPiece? Island { get; set; }
++    /// <summary>Legacy, see <see cref="Placements"/>. Ignored by pricing.</summary>
+     public string Placement { get; set; } = Placements.AgainstWalls;
+     /// <summary>Per-quote override of the config's waste %. Null means "use the default".</summary>
+     public double? WastePercentOverride { get; set; }
+@@ -145,10 +174,20 @@
+     public bool? Included { get; set; }
+ }
+ 
++/// <summary>Area of one countertop piece. The estimate's totals cover all pieces together.</summary>
++public class PieceArea
++{
++    public string Id { get; set; } = "";
++    public string Label { get; set; } = "";
++    public double AreaSqFt { get; set; }
++}
++
+ public class Estimate
+ {
+     public string Currency { get; set; } = "USD";
+     public double AreaSqFt { get; set; }
++    /// <summary>Per-piece areas (counter, then island if present). Estimates saved before islands have none.</summary>
++    public List<PieceArea> Pieces { get; set; } = [];
+     public double WastePercent { get; set; }
+     public double ExposedEdgeLinearFeet { get; set; }
+     public List<LineItem> Items { get; set; } = [];
+@@ -196,4 +235,6 @@
+     public Estimate? Estimate { get; set; }
+     public List<LayoutIssue> LayoutIssues { get; set; } = [];
+     public List<CutoutProblemItem> CutoutProblems { get; set; } = [];
++    /// <summary>"overlap" when the island covers part of the counter (a warning, like cutout problems), else null.</summary>
++    public string? IslandProblem { get; set; }
+ }
+
+--- a/backend/CounterQuote.Api/Domain/Pieces.cs	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/CounterQuote.Api/Domain/Pieces.cs	2026-12-01 14:53:51.169708758 +0000
+@@ -0,0 +1,104 @@
++namespace CounterQuote.Api.Domain;
++
++/// <summary>A countertop piece: the main counter or the island.</summary>
++public record Piece(string Id, string Label, Layout Layout, Point Origin, List<EdgeConfig> Edges, bool FinishedByDefault);
++
++public static class IslandProblems
++{
++    public const string Overlap = "overlap";
++}
++
++/// <summary>
++/// Countertop pieces (main counter + optional island), ported from frontend/src/geometry/pieces.ts.
++/// Only what the server needs: pricing walks the pieces, and validation checks cutouts per piece and
++/// whether the island overlaps the counter. Island placement is a UI concern and is not ported.
++/// </summary>
++public static class Pieces
++{
++    private const double Eps = 1e-6;
++
++    public static string PieceOf(Cutout cutout) => cutout.Piece ?? PieceIds.Main;
++
++    public static List<Cutout> CutoutsOnPiece(IEnumerable<Cutout> cutouts, string piece) =>
++        cutouts.Where(c => PieceOf(c) == piece).ToList();
++
++    /// <summary>The counter, then the island if there is one. Island edges default to finished; the counter follows its wall defaults.</summary>
++    public static List<Piece> GetPieces(QuoteDesign design)
++    {
++        var pieces = new List<Piece> { new(PieceIds.Main, "Counter", design.Layout, new Point(0, 0), design.Edges, false) };
++        if (design.Island is { } island)
++            pieces.Add(new Piece(PieceIds.Island, "Island", island.Layout, new Point(island.X, island.Y), island.Edges, true));
++        return pieces;
++    }
++
++    private static double N(double? v) => v ?? double.NaN;
++
++    /// <summary>Splits a (rectilinear) layout into non-overlapping rectangles, in its own coordinates.</summary>
++    public static List<Rect> GetLayoutRects(Layout layout)
++    {
++        double w = N(layout.Width), d = N(layout.Depth);
++        switch (layout.Shape)
++        {
++            case Shapes.Rectangle:
++                return [new Rect(0, 0, w, d)];
++            case Shapes.LShape:
++            {
++                double run = N(layout.RunDepth), leg = N(layout.LegWidth);
++                Rect[] rects = [new Rect(0, 0, w, run), new Rect(0, run, leg, d)];
++                return layout.Mirrored == true
++                    ? rects.Select(r => new Rect(w - r.X1, r.Y0, w - r.X0, r.Y1)).ToList()
++                    : rects.ToList();
++            }
++            case Shapes.UShape:
++            {
++                double back = N(layout.BackDepth), l = N(layout.LeftLegWidth), r = N(layout.RightLegWidth);
++                return [new Rect(0, 0, w, back), new Rect(0, back, l, d), new Rect(w - r, back, w, d)];
++            }
++            default:
++                throw new ArgumentException($"Unknown shape \"{layout.Shape}\".", nameof(layout));
++        }
++    }
++
++    public static List<Rect> GetPieceRects(Piece piece) =>
++        GetLayoutRects(piece.Layout)
++            .Select(r => new Rect(r.X0 + piece.Origin.X, r.Y0 + piece.Origin.Y, r.X1 + piece.Origin.X, r.Y1 + piece.Origin.Y))
++            .ToList();
++
++    private static bool OverlapsArea(Rect a, Rect b) =>
++        a.X0 < b.X1 - Eps && a.X1 > b.X0 + Eps && a.Y0 < b.Y1 - Eps && a.Y1 > b.Y0 + Eps;
++
++    /// <summary>Straight-line gap between two rectangles (0 when touching).</summary>
++    public static double RectGap(Rect a, Rect b)
++    {
++        double dx = Math.Max(0, Math.Max(a.X0 - b.X1, b.X0 - a.X1));
++        double dy = Math.Max(0, Math.Max(a.Y0 - b.Y1, b.Y0 - a.Y1));
++        return Math.Sqrt(dx * dx + dy * dy);
++    }
++
++    private static (bool Overlap, double Gap) Between(List<Rect> counter, List<Rect> island)
++    {
++        bool overlap = false;
++        double gap = double.PositiveInfinity;
++        foreach (Rect a in counter)
++            foreach (Rect b in island)
++            {
++                if (OverlapsArea(a, b)) overlap = true;
++                gap = Math.Min(gap, RectGap(a, b));
++            }
++        return (overlap, gap);
++    }
++
++    /// <summary>True when the island covers part of the main counter. Both layouts must be valid.</summary>
++    public static bool IslandOverlapsCounter(QuoteDesign design)
++    {
++        List<Piece> pieces = GetPieces(design);
++        return pieces.Count > 1 && Between(GetPieceRects(pieces[0]), GetPieceRects(pieces[1])).Overlap;
++    }
++
++    /// <summary>Shortest distance (inches) between the island and the counter, or null with no island.</summary>
++    public static double? IslandClearance(QuoteDesign design)
++    {
++        List<Piece> pieces = GetPieces(design);
++        return pieces.Count > 1 ? Between(GetPieceRects(pieces[0]), GetPieceRects(pieces[1])).Gap : null;
++    }
++}
+
+--- a/backend/CounterQuote.Api/Domain/PricingEngine.cs	2026-11-30 15:39:57.000000000 +0000
++++ b/backend/CounterQuote.Api/Domain/PricingEngine.cs	2026-12-02 07:06:32.572305588 +0000
+@@ -14,10 +14,14 @@
+ ///   Fabrication   net area x fabrication rate (cutting, polishing, seams, standard eased edge)
+ ///   Edge profiles exposed edge length x profile rate. Wall edges are never charged;
+ ///                 a 0-rate profile is "included" in fabrication.
+-///   Cutouts       quantity x per-type rate
++///   Cutouts       quantity x per-type rate (on either piece)
+ ///   Optional      flat or per-sq-ft charges switched on for the quote
+ ///   Tax           subtotal x tax rate
+ ///
++/// Pieces: the main counter and an optional island are priced together. Their areas add up for
++/// material, waste, fabrication and per-sq-ft services; each piece's exposed edges are charged by
++/// profile (island edges default to finished). See <see cref="Pieces"/>.
++///
+ /// Conventions kept from the frontend so both sides give identical numbers:
+ ///   - Area is the gross outline area; cutouts are NOT deducted.
+ ///   - Quantities are rounded to 2 decimals before multiplying, so every line
+@@ -48,7 +52,13 @@
+         var issues = new List<string>();
+         var items = new List<LineItem>();
+ 
+-        double areaSqFt = RoundMoney(Geometry.GetAreaSqFt(input.Layout));
++        List<Piece> pieces = Pieces.GetPieces(input);
++        var pieceAreas = pieces
++            .Select(p => new PieceArea { Id = p.Id, Label = p.Label, AreaSqFt = RoundMoney(Geometry.GetAreaSqFt(p.Layout)) })
++            .ToList();
++        double rawArea = 0;
++        foreach (Piece piece in pieces) rawArea += Geometry.GetAreaSqFt(piece.Layout);
++        double areaSqFt = RoundMoney(rawArea);
+         double wastePercent = config.WastePercent;
+         if (input.WastePercentOverride is double overridePercent)
+         {
+@@ -62,7 +72,9 @@
+         if (material is not null)
+         {
+             items.Add(Line("material", "material", $"{material.Name} slab", areaSqFt, "sqft", material.RatePerSqFt,
+-                detail: "Supply only. Fabrication and installation are charged separately below."));
++                detail: (pieces.Count > 1
++                    ? string.Join(" + ", pieceAreas.Select(p => $"{p.Label} {Num(p.AreaSqFt)} sq ft")) + ". "
++                    : "") + "Supply only. Fabrication and installation are charged separately below."));
+             double wasteSqFt = RoundMoney(areaSqFt * wastePercent / 100);
+             if (wasteSqFt > 0)
+             {
+@@ -79,20 +91,23 @@
+         var exposedByProfile = new Dictionary<string, (double Inches, List<string> Labels)>();
+         var profileOrder = new List<string>();
+         double exposedInches = 0;
+-        foreach (EdgeGeometry edge in Geometry.GetEdges(input.Layout))
++        foreach (Piece piece in pieces)
+         {
+-            EdgeConfig? chosen = input.Edges.FirstOrDefault(e => e.EdgeId == edge.Id);
+-            string condition = chosen?.Condition ?? (edge.WallByDefault ? EdgeConditions.Wall : EdgeConditions.Exposed);
+-            if (condition != EdgeConditions.Exposed) continue;
+-            string profileId = chosen?.ProfileId ?? config.DefaultEdgeProfileId;
+-            if (!exposedByProfile.TryGetValue(profileId, out var entry))
++            foreach (EdgeGeometry edge in Geometry.GetEdges(piece.Layout))
+             {
+-                entry = (0, new List<string>());
+-                profileOrder.Add(profileId);
++                EdgeConfig? chosen = piece.Edges.FirstOrDefault(e => e.EdgeId == edge.Id);
++                string defaultCondition = piece.FinishedByDefault || !edge.WallByDefault ? EdgeConditions.Exposed : EdgeConditions.Wall;
++                if ((chosen?.Condition ?? defaultCondition) != EdgeConditions.Exposed) continue;
++                string profileId = chosen?.ProfileId ?? config.DefaultEdgeProfileId;
++                if (!exposedByProfile.TryGetValue(profileId, out var entry))
++                {
++                    entry = (0, new List<string>());
++                    profileOrder.Add(profileId);
++                }
++                entry.Labels.Add(pieces.Count > 1 ? $"{piece.Label} {edge.Label.ToLowerInvariant()}" : edge.Label);
++                exposedByProfile[profileId] = (entry.Inches + edge.Length, entry.Labels);
++                exposedInches += edge.Length;
+             }
+-            entry.Labels.Add(edge.Label);
+-            exposedByProfile[profileId] = (entry.Inches + edge.Length, entry.Labels);
+-            exposedInches += edge.Length;
+         }
+         foreach (EdgeProfile profile in config.EdgeProfiles)
+         {
+@@ -135,6 +150,7 @@
+         {
+             Currency = config.Currency,
+             AreaSqFt = areaSqFt,
++            Pieces = pieceAreas,
+             WastePercent = wastePercent,
+             ExposedEdgeLinearFeet = RoundMoney(exposedInches / 12),
+             Items = items,
+
+--- a/backend/CounterQuote.Api/Migrations/20261202090000_AddQuoteIsland.Designer.cs	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/CounterQuote.Api/Migrations/20261202090000_AddQuoteIsland.Designer.cs	2026-12-02 07:08:04.601662762 +0000
+@@ -0,0 +1,225 @@
++﻿// <auto-generated />
++using System;
++using CounterQuote.Api.Data;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.EntityFrameworkCore.Infrastructure;
++using Microsoft.EntityFrameworkCore.Migrations;
++using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
++
++#nullable disable
++
++namespace CounterQuote.Api.Migrations
++{
++    [DbContext(typeof(AppDbContext))]
++    [Migration("20261202090000_AddQuoteIsland")]
++    partial class AddQuoteIsland
++    {
++        /// <inheritdoc />
++        protected override void BuildTargetModel(ModelBuilder modelBuilder)
++        {
++#pragma warning disable 612, 618
++            modelBuilder.HasAnnotation("ProductVersion", "9.0.23");
++
++            modelBuilder.Entity("CounterQuote.Api.Models.Job", b =>
++                {
++                    b.Property<int>("Id")
++                        .ValueGeneratedOnAdd()
++                        .HasColumnType("INTEGER");
++
++                    b.Property<DateTime>("CreatedDate")
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("CustomerName")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Material")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.HasKey("Id");
++
++                    b.ToTable("Jobs");
++                });
++
++            modelBuilder.Entity("CounterQuote.Api.Models.Material", b =>
++                {
++                    b.Property<string>("Id")
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("ColorFamily")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Description")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("ImageUrl")
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Name")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Pattern")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<double>("RatePerSqFt")
++                        .HasColumnType("REAL");
++
++                    b.Property<int>("SortOrder")
++                        .HasColumnType("INTEGER");
++
++                    b.Property<string>("Swatch")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Type")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.HasKey("Id");
++
++                    b.ToTable("Materials");
++                });
++
++            modelBuilder.Entity("CounterQuote.Api.Models.PricingConfigRecord", b =>
++                {
++                    b.Property<string>("Id")
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Currency")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("CutoutTypesJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("DefaultEdgeProfileId")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Disclaimer")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("EdgeProfilesJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<double>("FabricationRatePerSqFt")
++                        .HasColumnType("REAL");
++
++                    b.Property<string>("Label")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("OptionalChargesJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<double>("TaxRatePercent")
++                        .HasColumnType("REAL");
++
++                    b.Property<DateTime>("UpdatedAt")
++                        .HasColumnType("TEXT");
++
++                    b.Property<int>("Version")
++                        .HasColumnType("INTEGER");
++
++                    b.Property<double>("WastePercent")
++                        .HasColumnType("REAL");
++
++                    b.HasKey("Id");
++
++                    b.ToTable("PricingConfigs");
++                });
++
++            modelBuilder.Entity("CounterQuote.Api.Models.QuoteRecord", b =>
++                {
++                    b.Property<string>("Id")
++                        .HasColumnType("TEXT");
++
++                    b.Property<DateTime>("CreatedAt")
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("CutoutsJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("EdgesJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("EnabledChargeIdsJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("EstimateJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("IslandJson")
++                        .HasColumnType("TEXT");
++
++                    b.Property<int>("JobId")
++                        .HasColumnType("INTEGER");
++
++                    b.Property<string>("LayoutJson")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("MaterialId")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Notes")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("Placement")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<string>("PricingConfigId")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<int>("PricingConfigVersion")
++                        .HasColumnType("INTEGER");
++
++                    b.Property<string>("Shape")
++                        .IsRequired()
++                        .HasColumnType("TEXT");
++
++                    b.Property<double>("Total")
++                        .HasColumnType("REAL");
++
++                    b.Property<DateTime>("UpdatedAt")
++                        .HasColumnType("TEXT");
++
++                    b.Property<double?>("WastePercentOverride")
++                        .HasColumnType("REAL");
++
++                    b.HasKey("Id");
++
++                    b.HasIndex("JobId");
++
++                    b.ToTable("Quotes");
++                });
++
++            modelBuilder.Entity("CounterQuote.Api.Models.QuoteRecord", b =>
++                {
++                    b.HasOne("CounterQuote.Api.Models.Job", null)
++                        .WithMany()
++                        .HasForeignKey("JobId")
++                        .OnDelete(DeleteBehavior.Cascade)
++                        .IsRequired();
++                });
++#pragma warning restore 612, 618
++        }
++    }
++}
+
+--- a/backend/CounterQuote.Api/Migrations/20261202090000_AddQuoteIsland.cs	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/CounterQuote.Api/Migrations/20261202090000_AddQuoteIsland.cs	2026-12-02 07:08:04.601681939 +0000
+@@ -0,0 +1,29 @@
++﻿using Microsoft.EntityFrameworkCore.Migrations;
++
++#nullable disable
++
++namespace CounterQuote.Api.Migrations
++{
++    /// <inheritdoc />
++    public partial class AddQuoteIsland : Migration
++    {
++        /// <inheritdoc />
++        protected override void Up(MigrationBuilder migrationBuilder)
++        {
++            // Nullable: existing quotes simply have no island.
++            migrationBuilder.AddColumn<string>(
++                name: "IslandJson",
++                table: "Quotes",
++                type: "TEXT",
++                nullable: true);
++        }
++
++        /// <inheritdoc />
++        protected override void Down(MigrationBuilder migrationBuilder)
++        {
++            migrationBuilder.DropColumn(
++                name: "IslandJson",
++                table: "Quotes");
++        }
++    }
++}
+
+--- a/backend/CounterQuote.Api/Migrations/AppDbContextModelSnapshot.cs	2026-12-01 09:37:11.000000000 +0000
++++ b/backend/CounterQuote.Api/Migrations/AppDbContextModelSnapshot.cs	2026-12-02 07:08:04.601574784 +0000
+@@ -159,6 +159,9 @@
+                         .IsRequired()
+                         .HasColumnType("TEXT");
+ 
++                    b.Property<string>("IslandJson")
++                        .HasColumnType("TEXT");
++
+                     b.Property<int>("JobId")
+                         .HasColumnType("INTEGER");
+ 
+
+--- a/backend/CounterQuote.Api/Models/QuoteRecord.cs	2026-12-01 09:34:47.000000000 +0000
++++ b/backend/CounterQuote.Api/Models/QuoteRecord.cs	2026-12-01 14:53:51.170008833 +0000
+@@ -22,6 +22,8 @@
+     public string MaterialId { get; set; } = "";
+     public string Notes { get; set; } = "";
+     public string LayoutJson { get; set; } = "{}";
++    /// <summary>The optional island ({layout, x, y, edges}) as JSON text; null when the quote has no island.</summary>
++    public string? IslandJson { get; set; }
+     public string EdgesJson { get; set; } = "[]";
+     public string CutoutsJson { get; set; } = "[]";
+     public string EnabledChargeIdsJson { get; set; } = "[]";
+
+--- a/backend/CounterQuote.Api.Tests/IslandTests.cs	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/CounterQuote.Api.Tests/IslandTests.cs	2026-12-02 07:08:59.781327481 +0000
+@@ -0,0 +1,255 @@
++using CounterQuote.Api.Controllers;
++using CounterQuote.Api.Data;
++using CounterQuote.Api.Domain;
++using CounterQuote.Api.Models;
++using Microsoft.AspNetCore.Mvc;
++
++namespace CounterQuote.Api.Tests;
++
++/// <summary>
++/// The island is a second countertop piece next to the main counter. These rules tests need no
++/// database: they run the validator and pricing engine on the seed catalog (which ParityTests proves
++/// equals the frontend's catalog). Frontend/backend numeric agreement is covered by ParityTests.
++/// </summary>
++public class IslandRulesTests
++{
++    private static IslandPiece Island(double width = 60, double depth = 36, double x = 10, double y = 80) => new()
++    {
++        Layout = Designs.Rectangle(width, depth),
++        X = x,
++        Y = y,
++        Edges = Geometry.GetEdgeDefinitions(Shapes.Rectangle)
++            .Select(d => new EdgeConfig { EdgeId = d.Id, Condition = EdgeConditions.Exposed, ProfileId = "eased" })
++            .ToList(),
++    };
++
++    private static QuoteWrite KitchenWithIsland(int jobId)
++    {
++        QuoteWrite design = Designs.Kitchen(jobId);
++        design.Island = Island();
++        return design;
++    }
++
++    private static (PricingConfig Config, List<Material> Materials) Catalog() =>
++        (SeedData.DefaultPricingConfig(), SeedData.DefaultMaterials());
++
++    // ----- validation (pure) -----
++
++    [Fact]
++    public void A_well_formed_island_is_valid_and_has_no_problems()
++    {
++        var (config, materials) = Catalog();
++        DesignCheck check = DesignValidator.Check(KitchenWithIsland(1), config, materials);
++        Assert.True(check.IsValid);
++        Assert.True(check.LayoutValid);
++        Assert.Null(check.IslandProblem);
++    }
++
++    [Fact]
++    public void The_island_must_be_a_valid_rectangle()
++    {
++        var (config, materials) = Catalog();
++
++        QuoteWrite tooSmall = KitchenWithIsland(1);
++        tooSmall.Island!.Layout = Designs.Rectangle(5, 36);
++        DesignCheck check = DesignValidator.Check(tooSmall, config, materials);
++        Assert.Contains("island.layout.width", check.Errors.Keys);
++        Assert.False(check.LayoutValid);
++
++        QuoteWrite notRectangle = KitchenWithIsland(1);
++        notRectangle.Island!.Layout = new Layout { Shape = Shapes.LShape, Width = 120, Depth = 96, RunDepth = 25.5, LegWidth = 25.5, Mirrored = false };
++        Assert.Contains("island.layout.shape", DesignValidator.Check(notRectangle, config, materials).Errors.Keys);
++    }
++
++    [Fact]
++    public void The_island_position_and_edges_are_checked()
++    {
++        var (config, materials) = Catalog();
++
++        QuoteWrite behindWall = KitchenWithIsland(1);
++        behindWall.Island!.Y = -10;
++        Assert.Contains("island.position", DesignValidator.Check(behindWall, config, materials).Errors.Keys);
++
++        QuoteWrite farAway = KitchenWithIsland(1);
++        farAway.Island!.X = 5000;
++        Assert.Contains("island.position", DesignValidator.Check(farAway, config, materials).Errors.Keys);
++
++        QuoteWrite badEdges = KitchenWithIsland(1);
++        badEdges.Island!.Edges.Add(new EdgeConfig { EdgeId = "leg-end", Condition = EdgeConditions.Exposed, ProfileId = "eased" }); // not a rectangle edge
++        badEdges.Island.Edges[0].ProfileId = "mystery";
++        DesignCheck check = DesignValidator.Check(badEdges, config, materials);
++        Assert.Contains("island.edges[4].edgeId", check.Errors.Keys);
++        Assert.Contains("island.edges[0].profileId", check.Errors.Keys);
++    }
++
++    [Fact]
++    public void An_island_that_covers_the_counter_is_a_warning_not_an_error()
++    {
++        var (config, materials) = Catalog();
++        QuoteWrite design = KitchenWithIsland(1);
++        design.Island!.X = 20;
++        design.Island.Y = 10; // on top of the 96 x 25.5 counter
++        DesignCheck check = DesignValidator.Check(design, config, materials);
++        Assert.True(check.IsValid); // the editor still saves it, so the backend does too
++        Assert.Equal(IslandProblems.Overlap, check.IslandProblem);
++    }
++
++    [Fact]
++    public void Cutouts_are_checked_on_the_piece_they_sit_on()
++    {
++        var (config, materials) = Catalog();
++        QuoteWrite design = KitchenWithIsland(1);
++        // (30, 18) is fine on the 60 x 36 island but would be outside the 25.5 in deep counter.
++        design.Cutouts = [new Cutout { Id = "a", Piece = PieceIds.Island, TypeId = "cooktop", X = 30, Y = 18, Width = 30, Depth = 21 }];
++        Assert.Empty(DesignValidator.Check(design, config, materials).CutoutProblems);
++
++        design.Cutouts[0].Piece = null; // now it is on the counter
++        Assert.Contains(DesignValidator.Check(design, config, materials).CutoutProblems, p => p.Id == "a" && p.Problem == CutoutProblems.Outside);
++    }
++
++    [Fact]
++    public void A_cutout_cannot_be_on_an_island_that_does_not_exist_or_on_an_unknown_piece()
++    {
++        var (config, materials) = Catalog();
++        QuoteWrite noIsland = Designs.Kitchen(1);
++        noIsland.Cutouts = [new Cutout { Id = "a", Piece = PieceIds.Island, TypeId = "cooktop", X = 30, Y = 18, Width = 30, Depth = 21 }];
++        Assert.Contains("cutouts[0].piece", DesignValidator.Check(noIsland, config, materials).Errors.Keys);
++
++        QuoteWrite unknown = KitchenWithIsland(1);
++        unknown.Cutouts = [new Cutout { Id = "a", Piece = "balcony", TypeId = "cooktop", X = 30, Y = 18, Width = 30, Depth = 21 }];
++        Assert.Contains("cutouts[0].piece", DesignValidator.Check(unknown, config, materials).Errors.Keys);
++    }
++
++    [Fact]
++    public void Explicit_json_nulls_in_the_island_do_not_crash_validation()
++    {
++        var (config, materials) = Catalog();
++        QuoteWrite design = KitchenWithIsland(1);
++        design.Island!.Edges = null!;
++        DesignCheck check = DesignValidator.Check(design, config, materials);
++        Assert.True(check.IsValid);
++    }
++
++    // ----- pricing -----
++
++    [Fact]
++    public void The_island_adds_area_edges_and_cutouts_to_the_estimate()
++    {
++        var (config, materials) = Catalog();
++        QuoteWrite withoutIsland = Designs.Kitchen(1);
++        QuoteWrite withIsland = KitchenWithIsland(1);
++        withIsland.Cutouts.Add(new Cutout { Id = "c", Piece = PieceIds.Island, TypeId = "cooktop", X = 30, Y = 18, Width = 30, Depth = 21 });
++
++        Estimate before = PricingEngine.Calculate(withoutIsland, config, materials);
++        Estimate after = PricingEngine.Calculate(withIsland, config, materials);
++
++        Assert.Equal(2, after.Pieces.Count);
++        Assert.Equal(15, after.Pieces[1].AreaSqFt); // 60 x 36 in
++        Assert.Equal(before.AreaSqFt + 15, after.AreaSqFt);
++        Assert.Equal(before.ExposedEdgeLinearFeet + 16, after.ExposedEdgeLinearFeet); // all four island edges are finished
++        Assert.Contains(after.Items, i => i.Id == "cutout:cooktop" && i.Quantity == 1);
++        Assert.True(after.Total > before.Total);
++        Assert.Single(before.Pieces);
++    }
++
++}
++
++/// <summary>Saving, reading back and the estimates endpoint, against a real (SQLite) database with the migrations applied.</summary>
++public class IslandSavingTests : DbTestBase
++{
++    private static QuoteWrite KitchenWithIsland(int jobId)
++    {
++        QuoteWrite design = Designs.Kitchen(jobId);
++        design.Island = new IslandPiece
++        {
++            Layout = Designs.Rectangle(60, 36),
++            X = 10,
++            Y = 80,
++            Edges = Geometry.GetEdgeDefinitions(Shapes.Rectangle)
++                .Select(d => new EdgeConfig { EdgeId = d.Id, Condition = EdgeConditions.Exposed, ProfileId = "eased" })
++                .ToList(),
++        };
++        return design;
++    }
++
++    [Fact]
++    public async Task The_estimates_endpoint_prices_the_island_and_flags_an_overlap()
++    {
++        using AppDbContext db = CreateDb();
++        QuoteWrite design = KitchenWithIsland(1);
++        var clear = ActionResults.Value(await new EstimatesController(db).Calculate(design));
++        Assert.Equal(2, clear.Estimate!.Pieces.Count);
++        Assert.Null(clear.IslandProblem);
++
++        design.Island!.X = 20;
++        design.Island.Y = 10;
++        var overlapping = ActionResults.Value(await new EstimatesController(db).Calculate(design));
++        Assert.Equal(IslandProblems.Overlap, overlapping.IslandProblem);
++        Assert.NotNull(overlapping.Estimate); // still priced, like cutout problems
++    }
++
++    // ----- saving -----
++
++    [Fact]
++    public async Task An_island_and_its_cutouts_are_saved_priced_and_read_back()
++    {
++        int jobId = AddJob();
++        QuoteWrite design = KitchenWithIsland(jobId);
++        design.Island!.Edges[2].ProfileId = "ogee"; // front
++        design.Cutouts.Add(new Cutout { Id = "c", Piece = PieceIds.Island, TypeId = "cooktop", X = 30, Y = 18, Width = 30, Depth = 21 });
++
++        using (AppDbContext db = CreateDb())
++        {
++            var created = await new QuotesController(db).Create(design);
++            Assert.Equal(201, ActionResults.Status(created));
++            Assert.Equal(2, ActionResults.Value(created).Estimate.Pieces.Count);
++        }
++
++        using AppDbContext read = CreateDb();
++        Quote loaded = ActionResults.Value(await new QuotesController(read).GetCurrentForJob(jobId));
++        Assert.NotNull(loaded.Island);
++        Assert.Equal(60, loaded.Island!.Layout.Width);
++        Assert.Equal(36, loaded.Island.Layout.Depth);
++        Assert.Equal(10, loaded.Island.X);
++        Assert.Equal(80, loaded.Island.Y);
++        Assert.Equal("ogee", loaded.Island.Edges.Single(e => e.EdgeId == "front").ProfileId);
++        Assert.Equal(PieceIds.Island, loaded.Cutouts.Single(c => c.Id == "c").Piece);
++        Assert.Equal(2, loaded.Estimate.Pieces.Count);
++        Assert.Contains(loaded.Estimate.Items, i => i.Id == "edge:ogee");
++    }
++
++    [Fact]
++    public async Task Removing_the_island_on_update_clears_it()
++    {
++        int jobId = AddJob();
++        using (AppDbContext db = CreateDb())
++            await new QuotesController(db).Create(KitchenWithIsland(jobId));
++
++        QuoteWrite withoutIsland = Designs.Kitchen(jobId);
++        using (AppDbContext db = CreateDb())
++            Assert.Equal(200, ActionResults.Status(await new QuotesController(db).Update("quote_1", withoutIsland)));
++
++        using AppDbContext read = CreateDb();
++        Quote loaded = ActionResults.Value(await new QuotesController(read).GetCurrentForJob(jobId));
++        Assert.Null(loaded.Island);
++        Assert.Single(loaded.Estimate.Pieces);
++        Assert.Equal(2420.17, loaded.Estimate.Total); // the island-free default kitchen again
++    }
++
++    [Fact]
++    public async Task An_invalid_island_is_rejected_and_nothing_is_saved()
++    {
++        int jobId = AddJob();
++        QuoteWrite design = KitchenWithIsland(jobId);
++        design.Island!.Layout = Designs.Rectangle(5, 36);
++
++        using (AppDbContext db = CreateDb())
++        {
++            var result = await new QuotesController(db).Create(design);
++            Assert.Equal(400, ActionResults.Status(result));
++            Assert.Contains("island.layout.width", ActionResults.Errors(result).Keys);
++        }
++        using AppDbContext read = CreateDb();
++        Assert.Equal(404, ActionResults.Status(await new QuotesController(read).GetCurrentForJob(jobId)));
++    }
++}
+
+--- a/backend/CounterQuote.Api.Tests/Parity/generate.ts	2026-11-30 15:38:31.000000000 +0000
++++ b/backend/CounterQuote.Api.Tests/Parity/generate.ts	2026-12-02 07:07:27.007876070 +0000
+@@ -11,10 +11,11 @@
+ import { writeFileSync } from 'node:fs';
+ import { dirname, join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+-import type { Cutout, EdgeConfig, Layout, Placement, QuoteDesign } from '../../../frontend/src/domain/types';
++import type { Cutout, EdgeConfig, IslandPiece, Layout, QuoteDesign, RectangleLayout } from '../../../frontend/src/domain/types';
+ import { calculateEstimate } from '../../../frontend/src/pricing/calculateEstimate';
+ import { getEdgeDefinitions } from '../../../frontend/src/geometry/layout';
+ import { getCutoutProblem, validateLayout } from '../../../frontend/src/geometry/validation';
++import { islandClearance, islandOverlapsCounter } from '../../../frontend/src/geometry/pieces';
+ import { EXAMPLE_MATERIALS, EXAMPLE_PRICING } from '../../../frontend/src/services/mock/catalogData';
+ 
+ // Deterministic PRNG (mulberry32) so regenerating gives identical fixtures.
+@@ -50,34 +51,44 @@
+   return { shape, width, depth, backDepth: between(12, depth - 12, 0.5), leftLegWidth: left, rightLegWidth: right };
+ }
+ 
+-function randomEdges(layout: Layout, placement: Placement): EdgeConfig[] {
++function randomEdges(layout: Layout): EdgeConfig[] {
+   const defs = getEdgeDefinitions(layout.shape);
+   // Sometimes leave edges out entirely, so the engine's defaults are exercised too.
+   const subset = rand() < 0.25 ? defs.filter(() => rand() < 0.5) : defs;
+   return subset.map((d) => ({
+     edgeId: d.id,
+-    condition: placement === 'island' ? 'exposed' : rand() < 0.5 ? (d.wallByDefault ? 'wall' : 'exposed') : pick(['wall', 'exposed'] as const),
++    condition: rand() < 0.5 ? (d.wallByDefault ? 'wall' : 'exposed') : pick(['wall', 'exposed'] as const),
+     profileId: pick(config.edgeProfiles.map((p) => p.id)),
+   }));
+ }
+ 
+-function randomCutouts(): Cutout[] {
++function randomIsland(): IslandPiece {
++  const layout: RectangleLayout = { shape: 'rectangle', width: between(12, 120), depth: between(6, 60) };
++  return { layout, x: between(-50, 250, 0.5), y: between(0, 200, 0.5), edges: randomEdges(layout) };
++}
++
++function randomCutouts(hasIsland: boolean): Cutout[] {
+   const n = Math.floor(rand() * 5);
+-  return Array.from({ length: n }, (_, i) => ({
+-    id: `c${i}`,
+-    typeId: pick(config.cutoutTypes.map((t) => t.id)),
+-    x: between(0, 100), y: between(0, 30), width: between(1, 35), depth: between(1, 25),
+-  }));
++  return Array.from({ length: n }, (_, i) => {
++    // Pieces: island cutouts only when there is an island; the main counter's piece may be omitted (older quotes).
++    const piece = hasIsland && rand() < 0.4 ? 'island' : rand() < 0.5 ? 'main' : undefined;
++    return {
++      id: `c${i}`, ...(piece ? { piece } : {}),
++      typeId: pick(config.cutoutTypes.map((t) => t.id)),
++      x: between(0, 100), y: between(0, 30), width: between(1, 35), depth: between(1, 25),
++    };
++  });
+ }
+ 
+ function randomDesign(): QuoteDesign {
+   const layout = randomLayout();
+-  const placement: Placement = rand() < 0.3 ? 'island' : 'against-walls';
++  const island = rand() < 0.4 ? randomIsland() : undefined;
+   const design: QuoteDesign = {
+-    layout, placement,
++    layout,
++    ...(island ? { island } : {}),
+     materialId: pick(materials.map((m) => m.id)),
+-    edges: randomEdges(layout, placement),
+-    cutouts: randomCutouts(),
++    edges: randomEdges(layout),
++    cutouts: randomCutouts(!!island),
+     enabledChargeIds: config.optionalCharges.filter(() => rand() < 0.5).map((c) => c.id),
+     notes: '',
+   };
+@@ -88,7 +99,7 @@
+ 
+ const rect = (width: number, depth: number): Layout => ({ shape: 'rectangle', width, depth });
+ const base = (layout: Layout, extra: Partial<QuoteDesign> = {}): QuoteDesign => ({
+-  layout, placement: 'against-walls', materialId: 'quartz',
++  layout, materialId: 'quartz',
+   edges: getEdgeDefinitions(layout.shape).map((d) => ({ edgeId: d.id, condition: d.wallByDefault ? 'wall' : 'exposed', profileId: 'eased' })),
+   cutouts: [], enabledChargeIds: [], notes: '', ...extra,
+ });
+@@ -99,8 +110,8 @@
+     cutouts: [{ id: 's', typeId: 'sink-undermount', x: 48, y: 12.75, width: 30, depth: 18 }],
+     enabledChargeIds: ['installation', 'template'],
+   }),
+-  'island with extras': base(rect(84, 40), {
+-    placement: 'island', materialId: 'marble-grey', wastePercentOverride: 10,
++  'all edges finished with extras': base(rect(84, 40), {
++    materialId: 'marble-grey', wastePercentOverride: 10,
+     edges: getEdgeDefinitions('rectangle').map((d) => ({ edgeId: d.id, condition: 'exposed', profileId: d.id === 'front' ? 'ogee' : 'bullnose' })),
+     cutouts: [
+       { id: 'a', typeId: 'cooktop', x: 42, y: 20, width: 30, depth: 21 },
+@@ -121,6 +132,41 @@
+     cutouts: [{ id: 'x', typeId: 'weird', x: 30, y: 12, width: 10, depth: 10 }],
+     enabledChargeIds: ['not-a-charge'],
+   }),
++  // ----- separate island piece -----
++  'U with island holding the cooktop and sink': base({ shape: 'u-shape', width: 200, depth: 140, backDepth: 25.5, leftLegWidth: 25.5, rightLegWidth: 25.5 }, {
++    materialId: 'quartz-greige', enabledChargeIds: ['installation', 'template'],
++    island: {
++      layout: rect(96, 36), x: 52, y: 60,
++      edges: [
++        { edgeId: 'back', condition: 'exposed', profileId: 'bullnose' },
++        { edgeId: 'right', condition: 'exposed', profileId: 'eased' },
++        { edgeId: 'front', condition: 'exposed', profileId: 'ogee' },
++        { edgeId: 'left', condition: 'exposed', profileId: 'eased' },
++      ],
++    },
++    cutouts: [
++      { id: 'c1', piece: 'island', typeId: 'cooktop', x: 30, y: 18, width: 30, depth: 21 },
++      { id: 'c2', piece: 'island', typeId: 'sink-undermount', x: 70, y: 18, width: 30, depth: 18 },
++      { id: 'c3', piece: 'main', typeId: 'faucet-hole', x: 100, y: 5, width: 1.5, depth: 1.5 },
++    ],
++  }),
++  'L with island, island wall edge': base({ shape: 'l-shape', width: 120, depth: 96, runDepth: 25.5, legWidth: 25.5, mirrored: true }, {
++    materialId: 'granite-tan', enabledChargeIds: ['installation'],
++    island: {
++      layout: rect(60, 36), x: 20, y: 50,
++      edges: [
++        { edgeId: 'back', condition: 'wall', profileId: 'ogee' },
++        { edgeId: 'right', condition: 'exposed', profileId: 'bevel' },
++        { edgeId: 'front', condition: 'exposed', profileId: 'bevel' },
++        { edgeId: 'left', condition: 'exposed', profileId: 'eased' },
++      ],
++    },
++  }),
++  'island edges omitted default to finished': base(rect(96, 25.5), { island: { layout: rect(72, 36), x: 10, y: 80, edges: [] } }),
++  'island cutout without piece goes to the counter': base(rect(96, 25.5), {
++    island: { layout: rect(72, 36), x: 10, y: 80, edges: [] },
++    cutouts: [{ id: 'm', typeId: 'sink-dropin', x: 48, y: 12, width: 25, depth: 22 }],
++  }),
+   'zero waste': base(rect(100, 30), { wastePercentOverride: 0 }),
+   'negative waste is invalid': base(rect(100, 30), { wastePercentOverride: -5 }),
+   'edge defaults when edges omitted': base(rect(100, 30), { edges: [] }),
+@@ -178,9 +224,26 @@
+   return { layout, cutouts, problems };
+ });
+ 
+-const out = { materials, config, estimateCases, layoutValidation, cutoutCases };
++// Island vs counter: overlap and clearance on several counter shapes (incl. touching and mirrored cases).
++const counterLayouts: Layout[] = [...cutoutLayouts, { shape: 'u-shape', width: 200, depth: 140, backDepth: 30, leftLegWidth: 30, rightLegWidth: 40 }];
++const islandCases = counterLayouts.flatMap((layout) => {
++  const cases = [];
++  for (let i = 0; i < 60; i++) {
++    const island = { layout: { shape: 'rectangle' as const, width: between(12, 90, 0.5), depth: between(6, 50, 0.5) }, x: between(-10, layout.width + 60, 0.5), y: between(0, layout.depth + 120, 0.5), edges: [] };
++    cases.push({ layout, island });
++  }
++  // touching, overlapping by a hair, and just clear
++  const r = layout.shape === 'rectangle' ? layout : null;
++  if (r) {
++    for (const y of [r.depth, r.depth - 0.5, r.depth + 0.5, r.depth + 36]) cases.push({ layout, island: { layout: { shape: 'rectangle' as const, width: 40, depth: 30 }, x: 10, y, edges: [] } });
++  }
++  return cases.map((c) => ({ ...c, overlap: islandOverlapsCounter({ layout: c.layout, edges: [], island: c.island }), clearance: islandClearance({ layout: c.layout, edges: [], island: c.island }) }));
++});
++
++const out = { materials, config, estimateCases, layoutValidation, cutoutCases, islandCases };
+ const file = join(dirname(fileURLToPath(import.meta.url)), 'parity.json');
+ writeFileSync(file, JSON.stringify(out));
++console.log(`island cases: ${islandCases.length}, overlapping: ${islandCases.filter((c) => c.overlap).length}, with island estimates: ${estimateCases.filter((c) => c.design.island).length}`);
+ console.log(`wrote ${file}: ${estimateCases.length} estimates, ${layoutValidation.length} layouts, ${cutoutCases.length} cutout sets`);
+ const problemCount = cutoutCases.flatMap((c) => c.problems).filter((p) => p.problem).length;
+ console.log(`cutout problems recorded: ${problemCount}`);
+
+--- a/backend/CounterQuote.Api.Tests/ParityTests.cs	2026-12-01 09:38:17.000000000 +0000
++++ b/backend/CounterQuote.Api.Tests/ParityTests.cs	2026-12-02 07:08:34.893614777 +0000
+@@ -40,6 +40,12 @@
+         Assert.Contains(Parity.EstimateCases, c => c.Estimate.Issues.Count > 0);
+         Assert.Contains(Parity.CutoutCases.SelectMany(c => c.Problems), p => p.Problem == CutoutProblems.Outside);
+         Assert.Contains(Parity.CutoutCases.SelectMany(c => c.Problems), p => p.Problem == CutoutProblems.Overlap);
++        // Islands: priced with edges omitted, cutouts on both pieces, and overlap/clear geometry both ways.
++        Assert.Contains(Parity.EstimateCases, c => c.Design.Island is { Edges.Count: 0 });
++        Assert.Contains(Parity.EstimateCases, c => c.Design.Island is not null && c.Design.Cutouts.Any(k => k.Piece == PieceIds.Island));
++        Assert.Contains(Parity.EstimateCases, c => c.Estimate.Pieces.Count == 2);
++        Assert.Contains(Parity.IslandCases, c => c.Overlap);
++        Assert.Contains(Parity.IslandCases, c => !c.Overlap);
+     }
+ 
+     [Fact]
+@@ -78,6 +84,21 @@
+     }
+ 
+     [Fact]
++    public void Island_overlap_and_clearance_match_the_frontend()
++    {
++        for (int i = 0; i < Parity.IslandCases.Count; i++)
++        {
++            IslandCase c = Parity.IslandCases[i];
++            var design = new QuoteDesign { Layout = c.Layout, Island = c.Island };
++            Assert.True(c.Overlap == Pieces.IslandOverlapsCounter(design),
++                $"Island case {i} ({c.Layout.Shape}): frontend overlap={c.Overlap}, backend says {!c.Overlap}.");
++            double actual = Pieces.IslandClearance(design)!.Value;
++            Assert.True(Math.Abs(c.Clearance - actual) < 1e-9,
++                $"Island case {i} ({c.Layout.Shape}): frontend clearance {c.Clearance}, backend {actual}.");
++        }
++    }
++
++    [Fact]
+     public void Seed_data_is_the_frontend_example_catalog()
+     {
+         Same("materials", Parity.Materials, SeedData.DefaultMaterials());
+@@ -91,6 +112,15 @@
+         public List<EstimateCase> EstimateCases { get; set; } = [];
+         public List<LayoutCase> LayoutValidation { get; set; } = [];
+         public List<CutoutCase> CutoutCases { get; set; } = [];
++        public List<IslandCase> IslandCases { get; set; } = [];
++    }
++
++    private class IslandCase
++    {
++        public Layout Layout { get; set; } = new();
++        public IslandPiece Island { get; set; } = new();
++        public bool Overlap { get; set; }
++        public double Clearance { get; set; }
+     }
+ 
+     private class EstimateCase
+
+--- a/backend/README.md	2026-12-01 09:41:37.000000000 +0000
++++ b/backend/README.md	2026-12-02 07:10:03.227645615 +0000
+@@ -42,13 +42,17 @@
+ npx tsx backend/CounterQuote.Api.Tests/Parity/generate.ts   # from the repo root
+ ```
+ 
++## Island (second countertop piece)
++
++A quote can have an optional `island`: `{ layout (a rectangle), x, y, edges }`, where `x`/`y` place its back-left corner relative to the main counter's back-left corner. Each cutout has an optional `piece` (`"main"`, `"island"`, or absent = main) and its coordinates are relative to that piece. The engine (`Domain/PricingEngine.cs`, `Domain/Pieces.cs`) adds the pieces' areas for material, waste, fabrication and per-sq-ft services, charges each piece's finished edges by profile (island edges default to finished when omitted), and returns per-piece areas in `estimate.pieces`. An island that overlaps the counter is a warning (`islandProblem: "overlap"` from `POST /api/estimates`), not a save error, like misplaced cutouts. The old `placement` field is legacy and ignored by pricing.
++
+ ## Validation on save
+ 
+-Rejected (400): invalid or incomplete layout; unknown placement; negative waste override; unknown material, edge profile, cutout type or optional charge; edge ids not on the shape, duplicated, or with a bad condition; duplicate cutout ids or non-positive sizes; oversized lists/notes.
++Rejected (400): invalid or incomplete layout; an invalid island (must be a valid rectangle, positioned within 600 in of the counter and not behind its back wall; its edges are checked like the counter's); a cutout whose `piece` is unknown or is `island` on a quote with no island; unknown placement (legacy field); negative waste override; unknown material, edge profile, cutout type or optional charge; edge ids not on the shape, duplicated, or with a bad condition; duplicate cutout ids or non-positive sizes; oversized lists/notes.
+ Not rejected: cutouts that fall outside the outline or sit too close together. The editor shows those as warnings and still saves, so the server does too; they are returned by `POST /api/estimates` as `cutoutProblems`.
+ 
+ ## Database
+ 
+-Migrations: `Initial` (Jobs) then `AddQuotesAndCatalog` (Materials, PricingConfigs, Quotes with a cascading FK to Jobs). Layout, edges, cutouts, enabled charges and the estimate are stored as JSON text on the quote row because they are only read and written as a whole; job, material, shape, placement, notes, pricing version and total are real columns. The catalog is seeded once from the frontend's example data (`Data/SeedData.cs`, checked against the frontend by a test) and is edited through the API afterwards.
++Migrations: `Initial` (Jobs), `AddQuotesAndCatalog` (Materials, PricingConfigs, Quotes with a cascading FK to Jobs), then `AddQuoteIsland` (nullable `IslandJson` on Quotes). Layout, island, edges, cutouts, enabled charges and the estimate are stored as JSON text on the quote row because they are only read and written as a whole; job, material, shape, placement (legacy), notes, pricing version and total are real columns. The catalog is seeded once from the frontend's example data (`Data/SeedData.cs`, checked against the frontend by a test) and is edited through the API afterwards.
+ 
+ New migration: `dotnet ef migrations add <Name>` from `CounterQuote.Api` (tool manifest is in `.config`).
+
+--- a/frontend/README.md	2026-12-01 09:40:38.000000000 +0000
++++ b/frontend/README.md	2026-12-02 07:10:03.227239796 +0000
+@@ -60,9 +60,15 @@
+ 
+ Each material has a `type` (Quartz, Granite, ...), a `colorFamily` (white, beige, grey, black, brown, ...), a price, a swatch colour and a placeholder `pattern` (solid / speckled / veined). Set an optional `imageUrl` on a material to show a real slab photo instead of the placeholder. Data lives in `services/mock/catalogData.ts`; search/filter logic is in `domain/materialFilter.ts` (search matches name, type and colour; chips filter by colour family). The original five material ids/names are kept so existing jobs and saved quotes still resolve.
+ 
+-## Island preset
++## Island (a second countertop piece)
+ 
+-An island is not a new shape: it is any existing layout (usually a rectangle) with `placement: 'island'` on the quote. Choosing **Island** makes every perimeter edge finished by default (no wall edges) and, if the rectangle is still the stock 96 x 25.5, swaps it to a typical 84 x 40; custom sizes are kept. Switching back restores wall defaults. The preset resets edge choices (undoable); afterwards every edge can still be set to Wall/Finished with its own profile, and cutouts and pricing work as usual. Quotes saved before this existed load as "against walls".
++A quote has a main counter (rectangle, L or U) and, optionally, a separate freestanding **island**. The island is not a new shape type: it reuses the rectangle geometry and sits in the same room, placed by its back-left corner (`island.x`, `island.y`) relative to the counter's back-left corner. It has its own dimensions, its own per-edge Wall/Finished + profile settings (every island edge starts finished), and its own cutouts.
++
++- **Add / remove:** the Island section adds one in open space (the middle of a U's opening, the open corner of an L, or in front of a straight run). Removing it also removes the cutouts on it.
++- **Move / resize:** drag the island in the drawing (or use arrow keys when focused), or type its position and size. The island may not overlap the counter (typed values, drags and handle-resizes are rejected). A walkway warning appears when the gap to the counter is under 36 in. If a counter shape change would cover the island, it is moved to free space.
++- **Cutouts:** "Add to counter / Add to island" chooses where new cutouts go, and each cutout has an **On** selector to move it between pieces (e.g. put the sink or cooktop on the island). Cutout positions are relative to the piece they are on.
++- **Pricing:** areas of both pieces add up for material, waste, fabrication and any per-sq-ft services; each piece's finished edges are charged by profile (edge detail lists which piece/edge); cutouts are priced the same on either piece. The estimate shows the area split.
++- **Data:** `QuoteDesign.island` (`{layout, x, y, edges}`) and `Cutout.piece` (`'main' | 'island'`, absent = main). Both are optional, so older saved quotes load unchanged. Only one island is supported and it is always a rectangle.
+ 
+ ## Waste allowance
+ 
+@@ -79,7 +85,8 @@
+ ## Known limitations
+ 
+ - Seams, slab yield/nesting, backsplashes, inside-corner radii and sink-specific templates are not modelled.
+-- L-shape can be mirrored; other orientations/corner configurations (e.g. island shapes) are not supported.
++- L-shape can be mirrored; other orientations/corner configurations are not supported. One rectangular island only; no room walls or doors are modelled, so the island is placed relative to the counter.
++- Automatic cutout placement centres the first cutout on a piece, so a second large cutout may not fit until the first is moved.
+ - Quotes are stored in the browser only (per-device) until a backend quote API exists. A cleared browser loses them; the job record remains.
+ - Pricing rates are edited in code, not in the UI.
+ - No automated UI/E2E tests; geometry and pricing have unit tests.
+
+--- a/frontend/src/components/Workspace.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/Workspace.tsx	2026-12-01 10:44:04.233081156 +0000
+@@ -3,21 +3,25 @@
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { Link } from 'react-router-dom';
+ import type { Job } from '../api';
+-import type { DimensionKey, Material, PricingConfig, Quote, QuoteDesign } from '../domain/types';
++import type { DimensionKey, Material, PieceId, PricingConfig, Quote, QuoteDesign } from '../domain/types';
+ import { getEdges } from '../geometry/layout';
+-import { getCutoutProblem } from '../geometry/validation';
++import { getPieces, islandClearance, islandOverlapsCounter } from '../geometry/pieces';
++import { validateLayout } from '../geometry/validation';
+ import { useAutosave } from '../hooks/useAutosave';
+ import { calculateEstimate } from '../pricing/calculateEstimate';
+ import { formatMoney } from '../pricing/format';
+ import { useServices } from '../services/ServicesContext';
++import { withDimension } from '../state/designOperations';
++import { getDesignIssues } from '../state/designIssues';
+ import { useQuoteEditor } from '../state/useQuoteEditor';
+ import { CounterDrawing } from './drawing/CounterDrawing';
+ import { InspectorBar } from './drawing/InspectorBar';
+ import type { Selection } from './drawing/selection';
+-import { CutoutsSection, PROBLEM_TEXT } from './panels/CutoutsSection';
++import { CutoutsSection } from './panels/CutoutsSection';
+ import { EdgesSection } from './panels/EdgesSection';
+ import { EstimatePanel } from './panels/EstimatePanel';
+ import { ExtrasSection } from './panels/ExtrasSection';
++import { IslandSection } from './panels/IslandSection';
+ import { MaterialSection } from './panels/MaterialSection';
+ import { ShapeSection, dimensionInputId } from './panels/ShapeSection';
+ import { SaveStatus } from './SaveStatus';
+@@ -40,18 +44,10 @@
+   // ----- derived data (all from the same design) -----
+   const material = materials.find((m) => m.id === design.materialId);
+   const estimate = useMemo(() => calculateEstimate(design, { config, materials }), [design, config, materials]);
+-  const edgeGeometry = useMemo(() => getEdges(design.layout), [design.layout]);
+-  const designIssues = useMemo(() => {
+-    const issues: string[] = [];
+-    for (const c of design.cutouts) {
+-      const problem = getCutoutProblem(c, design.layout, design.cutouts);
+-      if (problem) {
+-        const name = config.cutoutTypes.find((t) => t.id === c.typeId)?.name ?? 'Cutout';
+-        issues.push(`${name}: ${PROBLEM_TEXT[problem]}`);
+-      }
+-    }
+-    return issues;
+-  }, [design.cutouts, design.layout, config.cutoutTypes]);
++  const pieces = useMemo(() => getPieces(design), [design]);
++  const edgeGeometry = useMemo(() => Object.fromEntries(pieces.map((p) => [p.id, getEdges(p.layout)])) as Record<PieceId, ReturnType<typeof getEdges>>, [pieces]);
++  const designIssues = useMemo(() => getDesignIssues(design, config), [design, config]);
++  const clearance = useMemo(() => islandClearance(design), [design]);
+ 
+   // ----- persistence -----
+   const meta = useRef({
+@@ -95,9 +91,19 @@
+   const autosave = useAutosave({ value: saveValue, save, initiallyDirty: initial.quote === null });
+ 
+   // ----- actions wired to the drawing -----
+-  const handleDimension = useCallback((key: DimensionKey, value: number) => actions.setDimension(key, value), [actions]);
+-  const focusDimension = useCallback((key: DimensionKey) => {
+-    const input = document.getElementById(dimensionInputId(key)) as HTMLInputElement | null;
++  const handleDimension = useCallback((piece: PieceId, key: DimensionKey, value: number) => actions.setDimension(piece, key, value), [actions]);
++  /** A dimension is allowed when the piece stays valid and the pieces do not overlap. */
++  const isDimensionAllowed = useCallback((piece: PieceId, key: DimensionKey, value: number) => {
++    const next = withDimension(design, piece, key, value);
++    const layout = piece === 'island' ? next.island?.layout : next.layout;
++    return !!layout && validateLayout(layout).length === 0 && !islandOverlapsCounter(next);
++  }, [design]);
++  const isIslandPositionAllowed = useCallback((x: number, y: number) => {
++    if (!design.island || y < 0) return false;
++    return !islandOverlapsCounter({ ...design, island: { ...design.island, x, y } });
++  }, [design]);
++  const focusDimension = useCallback((piece: PieceId, key: DimensionKey) => {
++    const input = document.getElementById(dimensionInputId(key, piece)) as HTMLInputElement | null;
+     input?.focus();
+     input?.select();
+   }, []);
+@@ -162,29 +168,51 @@
+       </div>
+ 
+       <aside className="panel panel-config" aria-label="Configuration">
+-        <ShapeSection layout={design.layout} placement={design.placement} onPlacement={actions.setPlacement} onShape={handleShape} onDimension={handleDimension} onMirrored={actions.setMirrored} />
++        <ShapeSection
++          layout={design.layout}
++          conflict={(key, value) => (islandOverlapsCounter(withDimension(design, 'main', key, value)) ? 'Would overlap the island.' : null)}
++          onShape={handleShape}
++          onDimension={(key, value) => handleDimension('main', key, value)}
++          onMirrored={actions.setMirrored}
++        />
++        <IslandSection
++          island={design.island}
++          mainLayout={design.layout}
++          clearance={clearance}
++          onAdd={actions.addIsland}
++          onRemove={() => { setSelection(null); actions.removeIsland(); }}
++          onDimension={(key, value) => handleDimension('island', key, value)}
++          onPosition={actions.setIslandPosition}
++        />
+         <MaterialSection materials={materials} config={config} selectedId={design.materialId}
+           onSelect={actions.setMaterial}
+           wastePercent={estimate.wastePercent}
+           wasteOverridden={design.wastePercentOverride !== undefined}
+           onWaste={actions.setWastePercent}
+         />
+-        <EdgesSection
+-          edges={edgeGeometry}
+-          configs={design.edges}
+-          config={config}
+-          selection={selection}
+-          onSelect={setSelection}
+-          onPatch={actions.patchEdge}
+-          onSetAllFinished={actions.setProfileOnExposedEdges}
+-        />
++        {pieces.map((piece) => (
++          <EdgesSection
++            key={piece.id}
++            piece={piece.id}
++            title={piece.id === 'island' ? 'Island edges' : 'Edges'}
++            finishedByDefault={piece.finishedByDefault}
++            edges={edgeGeometry[piece.id]}
++            configs={piece.edges}
++            config={config}
++            selection={selection}
++            onSelect={setSelection}
++            onPatch={(edgeId, patch) => actions.patchEdge(piece.id, edgeId, patch)}
++            onSetAllFinished={(profileId) => actions.setProfileOnExposedEdges(piece.id, profileId)}
++          />
++        ))}
+         <CutoutsSection
+-          layout={design.layout}
++          pieces={pieces}
+           cutouts={design.cutouts}
+           config={config}
+           selection={selection}
+           onSelect={setSelection}
+           onAdd={actions.addCutout}
++          onMovePiece={actions.moveCutoutToPiece}
+           onPatch={(id, patch) => actions.patchCutout(id, patch)}
+           onRemove={removeCutout}
+         />
+@@ -199,22 +227,23 @@
+           <span><i className="lg lg-cutout" /> Cutout</span>
+         </div>
+         <CounterDrawing
+-          layout={design.layout}
+-          edges={design.edges}
++          pieces={pieces}
+           cutouts={design.cutouts}
+           config={config}
+           material={material}
+           selection={selection}
+           onSelect={setSelection}
+           onDimensionChange={handleDimension}
++          isDimensionAllowed={isDimensionAllowed}
+           onFocusDimension={focusDimension}
++          onMoveIsland={actions.setIslandPosition}
++          isIslandPositionAllowed={isIslandPositionAllowed}
+           onMoveCutout={(id, x, y) => actions.patchCutout(id, { x, y }, `move:${id}`)}
+           onRemoveCutout={removeCutout}
+         />
+         <InspectorBar
+           selection={selection}
+-          edges={edgeGeometry}
+-          edgeConfigs={design.edges}
++          pieces={pieces}
+           cutouts={design.cutouts}
+           config={config}
+           onPatchEdge={actions.patchEdge}
+
+--- a/frontend/src/components/drawing/CounterDrawing.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/drawing/CounterDrawing.tsx	2026-12-01 10:44:04.234349424 +0000
+@@ -1,5 +1,5 @@
+ import { type KeyboardEvent, type PointerEvent, useMemo, useRef } from 'react';
+-import type { Cutout, CutoutType, DimensionKey, EdgeConfig, Layout, Material, PricingConfig, Point } from '../../domain/types';
++import type { Cutout, CutoutType, DimensionKey, EdgeConfig, Layout, Material, PieceId, PricingConfig, Point } from '../../domain/types';
+ import { useElementSize } from '../../hooks/useElementSize';
+ import {
+   type DimensionAnnotation,
+@@ -9,9 +9,9 @@
+   getDragHandles,
+   getEdges,
+   getOutline,
+-  setDimension,
+ } from '../../geometry/layout';
+-import { type CutoutProblem, cutoutRect, getCutoutProblem, isLayoutValid } from '../../geometry/validation';
++import { type Piece, cutoutsOnPiece, pieceOf } from '../../geometry/pieces';
++import { type CutoutProblem, cutoutRect, getCutoutProblem } from '../../geometry/validation';
+ import { formatInches } from '../../pricing/format';
+ import type { Selection } from './selection';
+ 
+@@ -24,56 +24,86 @@
+ const snapTo = (value: number, step: number) => Math.round(value / step) * step;
+ 
+ interface Props {
+-  layout: Layout;
+-  edges: EdgeConfig[];
++  /** The main counter and, when present, the separate island. */
++  pieces: Piece[];
+   cutouts: Cutout[];
+   config: PricingConfig;
+   material?: Material;
+   selection: Selection;
+   onSelect: (selection: Selection) => void;
+-  onDimensionChange: (key: DimensionKey, value: number) => void;
+-  onFocusDimension: (key: DimensionKey) => void;
++  onDimensionChange: (piece: PieceId, key: DimensionKey, value: number) => void;
++  /** Whether a drag may set this dimension (valid size, no overlap with the other piece). */
++  isDimensionAllowed: (piece: PieceId, key: DimensionKey, value: number) => boolean;
++  onFocusDimension: (piece: PieceId, key: DimensionKey) => void;
+   onMoveCutout: (id: string, x: number, y: number) => void;
+   onRemoveCutout: (id: string) => void;
++  onMoveIsland: (x: number, y: number) => void;
++  isIslandPositionAllowed: (x: number, y: number) => boolean;
+ }
+ 
+ export function CounterDrawing(props: Props) {
+-  const { layout, edges, cutouts, config, material, selection, onSelect } = props;
++  const { pieces, cutouts, config, material, selection, onSelect } = props;
+   const [wrapRef, size] = useElementSize<HTMLDivElement>();
++  const islandDrag = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+ 
+   const geometry = useMemo(
+-    () => ({
+-      outline: getOutline(layout),
+-      edges: getEdges(layout),
+-      dimensions: getDimensionAnnotations(layout),
+-      handles: getDragHandles(layout),
+-    }),
+-    [layout],
++    () =>
++      pieces.map((piece) => ({
++        piece,
++        outline: getOutline(piece.layout),
++        edges: getEdges(piece.layout),
++        dimensions: getDimensionAnnotations(piece.layout),
++        handles: getDragHandles(piece.layout),
++      })),
++    [pieces],
+   );
+ 
++  // Fit every piece in the room into the stage.
++  const x0 = Math.min(...pieces.map((p) => p.origin.x));
++  const y0 = Math.min(...pieces.map((p) => p.origin.y));
++  const x1 = Math.max(...pieces.map((p) => p.origin.x + p.layout.width));
++  const y1 = Math.max(...pieces.map((p) => p.origin.y + p.layout.depth));
+   const availW = Math.max(size.width - PAD.left - PAD.right, 60);
+   const availH = Math.max(size.height - PAD.top - PAD.bottom, 60);
+-  const scale = Math.min(availW / layout.width, availH / layout.depth, MAX_SCALE);
+-  const originX = PAD.left + (availW - layout.width * scale) / 2;
+-  const originY = PAD.top + (availH - layout.depth * scale) / 2;
+-  const toPx = (pt: Point): Point => ({ x: originX + pt.x * scale, y: originY + pt.y * scale });
++  const scale = Math.min(availW / (x1 - x0), availH / (y1 - y0), MAX_SCALE);
++  const originX = PAD.left + (availW - (x1 - x0) * scale) / 2 - x0 * scale;
++  const originY = PAD.top + (availH - (y1 - y0) * scale) / 2 - y0 * scale;
++  const toPx = (piece: Piece) => (pt: Point): Point => ({ x: originX + (pt.x + piece.origin.x) * scale, y: originY + (pt.y + piece.origin.y) * scale });
+   const path = (points: Point[]) => points.map((pt, i) => `${i ? 'L' : 'M'}${pt.x.toFixed(2)} ${pt.y.toFixed(2)}`).join(' ') + ' Z';
+ 
+-  const edgeConfig = (id: string, wallByDefault: boolean): EdgeConfig =>
+-    edges.find((e) => e.edgeId === id) ?? { edgeId: id, condition: wallByDefault ? 'wall' : 'exposed', profileId: config.defaultEdgeProfileId };
++  const edgeConfig = (piece: Piece, id: string, wallByDefault: boolean): EdgeConfig =>
++    piece.edges.find((e) => e.edgeId === id) ?? { edgeId: id, condition: !piece.finishedByDefault && wallByDefault ? 'wall' : 'exposed', profileId: config.defaultEdgeProfileId };
+   const profileFor = (id: string) => config.edgeProfiles.find((p) => p.id === id);
+   const typeFor = (id: string) => config.cutoutTypes.find((t) => t.id === id);
+ 
+   const problems = useMemo(() => {
+     const map = new Map<string, CutoutProblem>();
+-    for (const c of cutouts) {
+-      const problem = getCutoutProblem(c, layout, cutouts);
+-      if (problem) map.set(c.id, problem);
++    for (const piece of pieces) {
++      const here = cutoutsOnPiece(cutouts, piece.id);
++      for (const c of here) {
++        const problem = getCutoutProblem(c, piece.layout, here);
++        if (problem) map.set(c.id, problem);
++      }
+     }
+     return map;
+-  }, [cutouts, layout]);
++  }, [cutouts, pieces]);
+ 
+-  const selectedEdge = selection?.kind === 'edge' ? geometry.edges.find((e) => e.id === selection.id) : undefined;
++  const selectedEdge = selection?.kind === 'edge'
++    ? (() => {
++        const g = geometry.find((x) => x.piece.id === selection.piece);
++        const edge = g?.edges.find((e) => e.id === selection.id);
++        return g && edge ? { g, edge } : undefined;
++      })()
++    : undefined;
++
++  const island = pieces.find((p) => p.id === 'island');
++  const moveIsland = (x: number, y: number) => {
++    if (!island) return;
++    const free = (nx: number, ny: number) => props.isIslandPositionAllowed(nx, ny);
++    if (free(x, y)) props.onMoveIsland(x, y);
++    else if (free(x, island.origin.y)) props.onMoveIsland(x, island.origin.y); // slide along the counter
++    else if (free(island.origin.x, y)) props.onMoveIsland(island.origin.x, y);
++  };
+ 
+   return (
+     <div ref={wrapRef} className="drawing-wrap">
+@@ -83,7 +113,7 @@
+           width={size.width}
+           height={size.height}
+           role="group"
+-          aria-label={`Countertop drawing, ${layout.shape}`}
++          aria-label={`Countertop drawing${island ? ' with island' : ''}`}
+           onPointerDown={(e) => {
+             if (e.target === e.currentTarget) onSelect(null);
+           }}
+@@ -94,131 +124,195 @@
+             </pattern>
+           </defs>
+ 
+-          {/* Walls: hatched band outside every wall edge */}
+-          {geometry.edges.map((edge) => {
+-            if (edgeConfig(edge.id, edge.wallByDefault).condition !== 'wall') return null;
+-            const a = toPx(edge.a);
+-            const b = toPx(edge.b);
+-            const o = { x: edge.normal.x * WALL_BAND, y: edge.normal.y * WALL_BAND };
+-            return (
+-              <path
+-                key={`wall-${edge.id}`}
+-                d={path([a, b, { x: b.x + o.x, y: b.y + o.y }, { x: a.x + o.x, y: a.y + o.y }])}
+-                fill="url(#wall-hatch)"
+-                stroke="var(--wall)"
+-                strokeWidth="1"
+-              />
+-            );
+-          })}
+-
+-          {/* Countertop */}
+-          <path d={path(geometry.outline.map(toPx))} fill={material?.swatch ?? 'var(--stone)'} stroke="var(--ink)" strokeWidth="1.5" strokeLinejoin="miter" />
+-
+-          {/* Premium edge profiles, drawn just inside the outline */}
+-          {geometry.edges.map((edge) => {
+-            const cfg = edgeConfig(edge.id, edge.wallByDefault);
+-            const profile = profileFor(cfg.profileId);
+-            if (cfg.condition !== 'exposed' || !profile || profile.ratePerLinearFoot === 0) return null;
+-            const a = toPx(edge.a);
+-            const b = toPx(edge.b);
+-            const inset = 3.5;
+-            const lengthPx = edge.length * scale;
++          {geometry.map(({ piece, outline, edges: pieceEdges }) => {
++            const px = toPx(piece);
++            const isIsland = piece.id === 'island';
++            const tl = px({ x: 0, y: 0 });
+             return (
+-              <g key={`profile-${edge.id}`} pointerEvents="none">
+-                <line
+-                  x1={a.x - edge.normal.x * inset} y1={a.y - edge.normal.y * inset}
+-                  x2={b.x - edge.normal.x * inset} y2={b.y - edge.normal.y * inset}
+-                  stroke="var(--premium)" strokeWidth="3" strokeLinecap="butt"
++              <g key={`piece-${piece.id}`}>
++                {/* Walls: hatched band outside every wall edge */}
++                {pieceEdges.map((edge) => {
++                  if (edgeConfig(piece, edge.id, edge.wallByDefault).condition !== 'wall') return null;
++                  const a = px(edge.a);
++                  const b = px(edge.b);
++                  const o = { x: edge.normal.x * WALL_BAND, y: edge.normal.y * WALL_BAND };
++                  return (
++                    <path
++                      key={`wall-${edge.id}`}
++                      d={path([a, b, { x: b.x + o.x, y: b.y + o.y }, { x: a.x + o.x, y: a.y + o.y }])}
++                      fill="url(#wall-hatch)"
++                      stroke="var(--wall)"
++                      strokeWidth="1"
++                    />
++                  );
++                })}
++
++                {/* Countertop (the island can be dragged and nudged) */}
++                <path
++                  className={isIsland ? 'piece-island' : undefined}
++                  d={path(outline.map(px))}
++                  fill={material?.swatch ?? 'var(--stone)'}
++                  stroke="var(--ink)"
++                  strokeWidth="1.5"
++                  strokeLinejoin="miter"
++                  tabIndex={isIsland ? 0 : undefined}
++                  role={isIsland ? 'button' : undefined}
++                  aria-label={isIsland ? 'Island counter. Drag to move, or use arrow keys.' : undefined}
++                  onPointerDown={isIsland ? (e: PointerEvent<SVGPathElement>) => {
++                    e.stopPropagation();
++                    onSelect(null);
++                    e.currentTarget.setPointerCapture(e.pointerId);
++                    islandDrag.current = { x: e.clientX, y: e.clientY, ox: piece.origin.x, oy: piece.origin.y };
++                  } : undefined}
++                  onPointerMove={isIsland ? (e: PointerEvent<SVGPathElement>) => {
++                    const d = islandDrag.current;
++                    if (!d) return;
++                    const x = snapTo(d.ox + (e.clientX - d.x) / scale, 1);
++                    const y = snapTo(d.oy + (e.clientY - d.y) / scale, 1);
++                    if (x !== piece.origin.x || y !== piece.origin.y) moveIsland(x, y);
++                  } : undefined}
++                  onPointerUp={isIsland ? () => { islandDrag.current = null; } : undefined}
++                  onPointerCancel={isIsland ? () => { islandDrag.current = null; } : undefined}
++                  onKeyDown={isIsland ? (e: KeyboardEvent<SVGPathElement>) => {
++                    const step = e.shiftKey ? 6 : 1;
++                    const moves: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
++                    if (moves[e.key]) {
++                      e.preventDefault();
++                      moveIsland(piece.origin.x + moves[e.key][0], piece.origin.y + moves[e.key][1]);
++                    }
++                  } : undefined}
+                 />
+-                {lengthPx > 110 && selectedEdge?.id !== edge.id && (
+-                  <text
+-                    className="svg-chip premium-chip"
+-                    x={(a.x + b.x) / 2 - edge.normal.x * 17}
+-                    y={(a.y + b.y) / 2 - edge.normal.y * 17}
+-                    textAnchor="middle" dominantBaseline="central"
+-                  >
+-                    {profile.name}
+-                  </text>
++                {isIsland && piece.layout.width * scale > 80 && (
++                  <text className="svg-chip island-chip" x={tl.x + 10} y={tl.y + 16} pointerEvents="none">Island</text>
+                 )}
++
++                {/* Premium edge profiles, drawn just inside the outline */}
++                {pieceEdges.map((edge) => {
++                  const cfg = edgeConfig(piece, edge.id, edge.wallByDefault);
++                  const profile = profileFor(cfg.profileId);
++                  if (cfg.condition !== 'exposed' || !profile || profile.ratePerLinearFoot === 0) return null;
++                  const a = px(edge.a);
++                  const b = px(edge.b);
++                  const inset = 3.5;
++                  const isSelected = selectedEdge?.g.piece.id === piece.id && selectedEdge.edge.id === edge.id;
++                  return (
++                    <g key={`profile-${edge.id}`} pointerEvents="none">
++                      <line
++                        x1={a.x - edge.normal.x * inset} y1={a.y - edge.normal.y * inset}
++                        x2={b.x - edge.normal.x * inset} y2={b.y - edge.normal.y * inset}
++                        stroke="var(--premium)" strokeWidth="3" strokeLinecap="butt"
++                      />
++                      {edge.length * scale > 110 && !isSelected && (
++                        <text
++                          className="svg-chip premium-chip"
++                          x={(a.x + b.x) / 2 - edge.normal.x * 17}
++                          y={(a.y + b.y) / 2 - edge.normal.y * 17}
++                          textAnchor="middle" dominantBaseline="central"
++                        >
++                          {profile.name}
++                        </text>
++                      )}
++                    </g>
++                  );
++                })}
+               </g>
+             );
+           })}
+ 
+-          {/* Selected edge */}
++          {/* Selected edge highlight */}
+           {selectedEdge && (
+-            <g pointerEvents="none">
+-              <line
+-                x1={toPx(selectedEdge.a).x} y1={toPx(selectedEdge.a).y}
+-                x2={toPx(selectedEdge.b).x} y2={toPx(selectedEdge.b).y}
+-                stroke="var(--accent)" strokeWidth="5" strokeLinecap="round" opacity="0.9"
+-              />
+-            </g>
++            <line
++              pointerEvents="none"
++              x1={toPx(selectedEdge.g.piece)(selectedEdge.edge.a).x} y1={toPx(selectedEdge.g.piece)(selectedEdge.edge.a).y}
++              x2={toPx(selectedEdge.g.piece)(selectedEdge.edge.b).x} y2={toPx(selectedEdge.g.piece)(selectedEdge.edge.b).y}
++              stroke="var(--accent)" strokeWidth="5" strokeLinecap="round" opacity="0.9"
++            />
+           )}
+ 
+           {/* Edge hit areas (keyboard + pointer) */}
+-          {geometry.edges.map((edge) => {
+-            const a = toPx(edge.a);
+-            const b = toPx(edge.b);
+-            const cfg = edgeConfig(edge.id, edge.wallByDefault);
+-            const select = () => onSelect({ kind: 'edge', id: edge.id });
++          {geometry.map(({ piece, edges: pieceEdges }) =>
++            pieceEdges.map((edge) => {
++              const px = toPx(piece);
++              const a = px(edge.a);
++              const b = px(edge.b);
++              const cfg = edgeConfig(piece, edge.id, edge.wallByDefault);
++              const select = () => onSelect({ kind: 'edge', piece: piece.id, id: edge.id });
++              const name = `${pieces.length > 1 ? `${piece.label} ` : ''}${edge.label}`;
++              return (
++                <line
++                  key={`hit-${piece.id}-${edge.id}`}
++                  className="edge-hit"
++                  x1={a.x} y1={a.y} x2={b.x} y2={b.y}
++                  tabIndex={0}
++                  role="button"
++                  aria-label={`${name} edge, ${formatInches(edge.length)}, ${cfg.condition === 'wall' ? 'against wall' : `finished with ${profileFor(cfg.profileId)?.name ?? 'unknown'} profile`}`}
++                  aria-pressed={selection?.kind === 'edge' && selection.piece === piece.id && selection.id === edge.id}
++                  onPointerDown={(e) => { e.stopPropagation(); select(); }}
++                  onKeyDown={(e) => {
++                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(); }
++                    if (e.key === 'Escape') onSelect(null);
++                  }}
++                />
++              );
++            }),
++          )}
++
++          {/* Cutouts, each in its own piece's coordinates */}
++          {cutouts.map((cutout) => {
++            const piece = pieces.find((p) => p.id === pieceOf(cutout)) ?? pieces[0];
+             return (
+-              <line
+-                key={`hit-${edge.id}`}
+-                className="edge-hit"
+-                x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+-                tabIndex={0}
+-                role="button"
+-                aria-label={`${edge.label} edge, ${formatInches(edge.length)}, ${cfg.condition === 'wall' ? 'against wall' : `finished with ${profileFor(cfg.profileId)?.name ?? 'unknown'} profile`}`}
+-                aria-pressed={selection?.kind === 'edge' && selection.id === edge.id}
+-                onPointerDown={(e) => { e.stopPropagation(); select(); }}
+-                onKeyDown={(e) => {
+-                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(); }
+-                  if (e.key === 'Escape') onSelect(null);
+-                }}
++              <CutoutShape
++                key={cutout.id}
++                cutout={cutout}
++                type={typeFor(cutout.typeId)}
++                scale={scale}
++                toPx={toPx(piece)}
++                selected={selection?.kind === 'cutout' && selection.id === cutout.id}
++                problem={problems.get(cutout.id)}
++                layout={piece.layout}
++                all={cutoutsOnPiece(cutouts, piece.id)}
++                onSelect={() => onSelect({ kind: 'cutout', id: cutout.id })}
++                onMove={props.onMoveCutout}
++                onRemove={() => props.onRemoveCutout(cutout.id)}
++                onDeselect={() => onSelect(null)}
+               />
+             );
+           })}
+ 
+-          {/* Cutouts */}
+-          {cutouts.map((cutout) => (
+-            <CutoutShape
+-              key={cutout.id}
+-              cutout={cutout}
+-              type={typeFor(cutout.typeId)}
+-              scale={scale}
+-              toPx={toPx}
+-              selected={selection?.kind === 'cutout' && selection.id === cutout.id}
+-              problem={problems.get(cutout.id)}
+-              layout={layout}
+-              all={cutouts}
+-              onSelect={() => onSelect({ kind: 'cutout', id: cutout.id })}
+-              onMove={props.onMoveCutout}
+-              onRemove={() => props.onRemoveCutout(cutout.id)}
+-              onDeselect={() => onSelect(null)}
+-            />
+-          ))}
+-
+           {/* Selected edge label, above cutouts */}
+           {selectedEdge && (() => {
+-            const cfg = edgeConfig(selectedEdge.id, selectedEdge.wallByDefault);
++            const { g, edge } = selectedEdge;
++            const cfg = edgeConfig(g.piece, edge.id, edge.wallByDefault);
+             const profile = cfg.condition === 'wall' ? 'Wall' : profileFor(cfg.profileId)?.name ?? '';
+-            const m = toPx(selectedEdge.mid);
++            const m = toPx(g.piece)(edge.mid);
+             return (
+-              <text className="svg-chip accent-chip" pointerEvents="none" x={m.x - selectedEdge.normal.x * 24} y={m.y - selectedEdge.normal.y * 24} textAnchor="middle" dominantBaseline="central">
+-                {selectedEdge.label} · {formatInches(selectedEdge.length)} · {profile}
++              <text className="svg-chip accent-chip" pointerEvents="none" x={m.x - edge.normal.x * 24} y={m.y - edge.normal.y * 24} textAnchor="middle" dominantBaseline="central">
++                {edge.label} · {formatInches(edge.length)} · {profile}
+               </text>
+             );
+           })()}
+ 
+           {/* Dimensions */}
+-          {geometry.dimensions.map((ann) => (
+-            <DimensionLine key={ann.id} ann={ann} toPx={toPx} onActivate={props.onFocusDimension} />
+-          ))}
++          {geometry.map(({ piece, dimensions }) =>
++            dimensions.map((ann) => (
++              <DimensionLine key={`${piece.id}-${ann.id}`} ann={ann} toPx={toPx(piece)} onActivate={(k) => props.onFocusDimension(piece.id, k)} />
++            )),
++          )}
+ 
+           {/* Drag handles */}
+-          {geometry.handles.map((handle) => (
+-            <Handle key={handle.field} handle={handle} layout={layout} scale={scale} toPx={toPx} onChange={props.onDimensionChange} />
+-          ))}
++          {geometry.map(({ piece, handles }) =>
++            handles.map((handle) => (
++              <Handle
++                key={`${piece.id}-${handle.field}`}
++                handle={handle}
++                layout={piece.layout}
++                scale={scale}
++                toPx={toPx(piece)}
++                onChange={(k, v) => props.onDimensionChange(piece.id, k, v)}
++                isAllowed={(k, v) => props.isDimensionAllowed(piece.id, k, v)}
++              />
++            )),
++          )}
+         </svg>
+       )}
+     </div>
+@@ -266,8 +360,8 @@
+ 
+ // ---------- Resize handle ----------
+ 
+-function Handle({ handle, layout, scale, toPx, onChange }: {
+-  handle: DragHandle; layout: Layout; scale: number; toPx: (p: Point) => Point; onChange: (k: DimensionKey, v: number) => void;
++function Handle({ handle, layout, scale, toPx, onChange, isAllowed }: {
++  handle: DragHandle; layout: Layout; scale: number; toPx: (p: Point) => Point; onChange: (k: DimensionKey, v: number) => void; isAllowed: (k: DimensionKey, v: number) => boolean;
+ }) {
+   const drag = useRef<{ start: number; x: number; y: number } | null>(null);
+   const at = toPx(handle.at);
+@@ -281,7 +375,7 @@
+     if (!d) return;
+     const deltaPx = handle.axis === 'x' ? e.clientX - d.x : e.clientY - d.y;
+     const value = snapTo(d.start + (handle.sign * deltaPx) / scale, 0.5);
+-    if (value !== getDimension(layout, handle.field) && isLayoutValid(setDimension(layout, handle.field, value))) {
++    if (value !== getDimension(layout, handle.field) && isAllowed(handle.field, value)) {
+       onChange(handle.field, value);
+     }
+   };
+
+--- a/frontend/src/components/drawing/InspectorBar.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/drawing/InspectorBar.tsx	2026-12-01 10:44:04.235410357 +0000
+@@ -1,33 +1,34 @@
+ import { Trash2 } from 'lucide-react';
+-import type { Cutout, EdgeConfig, PricingConfig } from '../../domain/types';
+-import type { EdgeGeometry } from '../../geometry/layout';
++import type { Cutout, EdgeConfig, PieceId, PricingConfig } from '../../domain/types';
++import { getEdges } from '../../geometry/layout';
++import type { Piece } from '../../geometry/pieces';
+ import { formatInches } from '../../pricing/format';
+ import { EdgeControls } from '../panels/EdgeControls';
+ import type { Selection } from './selection';
+ 
+ interface Props {
+   selection: Selection;
+-  edges: EdgeGeometry[];
+-  edgeConfigs: EdgeConfig[];
++  pieces: Piece[];
+   cutouts: Cutout[];
+   config: PricingConfig;
+-  onPatchEdge: (edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => void;
++  onPatchEdge: (piece: PieceId, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => void;
+   onRemoveCutout: (id: string) => void;
+ }
+ 
+ /** Context bar under the drawing: edits whatever is selected in the drawing. */
+-export function InspectorBar({ selection, edges, edgeConfigs, cutouts, config, onPatchEdge, onRemoveCutout }: Props) {
++export function InspectorBar({ selection, pieces, cutouts, config, onPatchEdge, onRemoveCutout }: Props) {
+   if (selection?.kind === 'edge') {
+-    const geometry = edges.find((e) => e.id === selection.id);
+-    if (geometry) {
+-      const cfg = edgeConfigs.find((c) => c.edgeId === geometry.id) ?? { edgeId: geometry.id, condition: geometry.wallByDefault ? 'wall' as const : 'exposed' as const, profileId: config.defaultEdgeProfileId };
++    const piece = pieces.find((p) => p.id === selection.piece);
++    const geometry = piece ? getEdges(piece.layout).find((e) => e.id === selection.id) : undefined;
++    if (piece && geometry) {
++      const cfg = piece.edges.find((c) => c.edgeId === geometry.id) ?? { edgeId: geometry.id, condition: !piece.finishedByDefault && geometry.wallByDefault ? 'wall' as const : 'exposed' as const, profileId: config.defaultEdgeProfileId };
+       return (
+         <div className="inspector" role="region" aria-label="Selected edge">
+           <div className="inspector-title">
+-            <strong>{geometry.label} edge</strong>
++            <strong>{pieces.length > 1 ? `${piece.label} · ` : ''}{geometry.label} edge</strong>
+             <span className="muted">{formatInches(geometry.length)}</span>
+           </div>
+-          <EdgeControls edge={cfg} label={geometry.label} config={config} onChange={(patch) => onPatchEdge(geometry.id, patch)} />
++          <EdgeControls edge={cfg} label={geometry.label} config={config} onChange={(patch) => onPatchEdge(piece.id, geometry.id, patch)} />
+         </div>
+       );
+     }
+
+--- a/frontend/src/components/drawing/selection.ts	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/drawing/selection.ts	2026-12-01 10:44:04.236599895 +0000
+@@ -1 +1,3 @@
+-export type Selection = { kind: 'edge'; id: string } | { kind: 'cutout'; id: string } | null;
++import type { PieceId } from '../../domain/types';
++
++export type Selection = { kind: 'edge'; piece: PieceId; id: string } | { kind: 'cutout'; id: string } | null;
+
+--- a/frontend/src/components/panels/CutoutsSection.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/panels/CutoutsSection.tsx	2026-12-01 10:44:04.237704435 +0000
+@@ -1,36 +1,47 @@
+ import { Plus, Trash2 } from 'lucide-react';
+ import { useState } from 'react';
+-import type { Cutout, Layout, PricingConfig } from '../../domain/types';
+-import { getCutoutProblem, type CutoutProblem } from '../../geometry/validation';
++import type { Cutout, PieceId, PricingConfig } from '../../domain/types';
++import { cutoutsOnPiece, pieceOf, type Piece } from '../../geometry/pieces';
++import { CUTOUT_PROBLEM_TEXT as PROBLEM_TEXT, getCutoutProblem } from '../../geometry/validation';
+ import { formatMoney } from '../../pricing/format';
+ import type { Selection } from '../drawing/selection';
+ import { NumberField } from '../ui/NumberField';
+ import { Section } from '../ui/Section';
+ 
+ interface Props {
+-  layout: Layout;
++  /** Counter and (if present) island. */
++  pieces: Piece[];
+   cutouts: Cutout[];
+   config: PricingConfig;
+   selection: Selection;
+   onSelect: (s: Selection) => void;
+-  onAdd: (typeId: string) => boolean;
++  onAdd: (typeId: string, piece: PieceId) => boolean;
++  /** Returns false when the other piece has no room. */
++  onMovePiece: (id: string, piece: PieceId) => boolean;
+   onPatch: (id: string, patch: Partial<Omit<Cutout, 'id'>>) => void;
+   onRemove: (id: string) => void;
+ }
+ 
+-export const PROBLEM_TEXT: Record<CutoutProblem, string> = {
+-  outside: 'Must stay inside the countertop, at least 1 in from the edges.',
+-  overlap: 'Overlaps another cutout.',
+-};
+-
+-export function CutoutsSection({ layout, cutouts, config, selection, onSelect, onAdd, onPatch, onRemove }: Props) {
++export function CutoutsSection({ pieces, cutouts, config, selection, onSelect, onAdd, onMovePiece, onPatch, onRemove }: Props) {
+   const [notice, setNotice] = useState<string | null>(null);
++  const [target, setTarget] = useState<PieceId>('main');
++  const hasIsland = pieces.length > 1;
++  const addTo: PieceId = hasIsland ? target : 'main';
+   const add = (typeId: string, name: string) => {
+-    setNotice(onAdd(typeId) ? null : `No room to place a ${name.toLowerCase()}. Make the countertop larger or remove a cutout.`);
++    setNotice(onAdd(typeId, addTo) ? null : `No room to place a ${name.toLowerCase()} on the ${addTo === 'island' ? 'island' : 'counter'}. Make it larger or remove a cutout.`);
+   };
+ 
+   return (
+     <Section title="Cutouts" id="cutouts" aside={<span className="muted">{cutouts.length} added</span>}>
++      {hasIsland && (
++        <div className="segmented small" role="radiogroup" aria-label="Add cutouts to">
++          {pieces.map((p) => (
++            <button key={p.id} type="button" role="radio" aria-checked={addTo === p.id} className={addTo === p.id ? 'active' : ''} onClick={() => setTarget(p.id)}>
++              Add to {p.label.toLowerCase()}
++            </button>
++          ))}
++        </div>
++      )}
+       <div className="add-grid" role="group" aria-label="Add a cutout">
+         {config.cutoutTypes.map((type) => (
+           <button key={type.id} type="button" className="btn-add" onClick={() => add(type.id, type.name.replace(/ cutout$/i, ''))} title={`${type.description}, ${formatMoney(type.ratePerUnit, config.currency)} each`}>
+@@ -48,9 +59,11 @@
+           {cutouts.map((cutout) => {
+             const type = config.cutoutTypes.find((t) => t.id === cutout.typeId);
+             const selected = selection?.kind === 'cutout' && selection.id === cutout.id;
+-            const problem = getCutoutProblem(cutout, layout, cutouts);
++            const piece = pieces.find((p) => p.id === pieceOf(cutout)) ?? pieces[0];
++            const here = cutoutsOnPiece(cutouts, piece.id);
++            const problem = getCutoutProblem(cutout, piece.layout, here);
+             const check = (patch: Partial<Cutout>) => {
+-              const p = getCutoutProblem({ ...cutout, ...patch }, layout, cutouts);
++              const p = getCutoutProblem({ ...cutout, ...patch }, piece.layout, here);
+               return p ? PROBLEM_TEXT[p] : null;
+             };
+             const fixedSize = type?.appearance === 'hole';
+@@ -65,6 +78,18 @@
+                     <Trash2 size={15} aria-hidden="true" />
+                   </button>
+                 </div>
++                {hasIsland && (
++                  <div className="field">
++                    <label htmlFor={`piece-${cutout.id}`}>On</label>
++                    <select
++                      id={`piece-${cutout.id}`}
++                      value={piece.id}
++                      onChange={(e) => setNotice(onMovePiece(cutout.id, e.target.value as PieceId) ? null : `No room on the ${e.target.value === 'island' ? 'island' : 'counter'} for that cutout.`)}
++                    >
++                      {pieces.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
++                    </select>
++                  </div>
++                )}
+                 {problem && <p className="field-error">{PROBLEM_TEXT[problem]}</p>}
+                 <div className="field-grid">
+                   <NumberField label="From left (center)" value={cutout.x} validate={(v) => check({ x: v })} onCommit={(x) => onPatch(cutout.id, { x })} />
+@@ -81,7 +106,7 @@
+           })}
+         </ul>
+       )}
+-      <p className="hint">Drag a cutout in the drawing, or select it and use the arrow keys. Positions are measured from the back-left corner.</p>
++      <p className="hint">Drag a cutout in the drawing, or select it and use the arrow keys. Positions are measured from the back-left corner of the counter or island the cutout is on.</p>
+     </Section>
+   );
+ }
+
+--- a/frontend/src/components/panels/EdgesSection.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/panels/EdgesSection.tsx	2026-12-01 10:44:04.238737642 +0000
+@@ -1,4 +1,4 @@
+-import type { EdgeConfig, PricingConfig } from '../../domain/types';
++import type { EdgeConfig, PieceId, PricingConfig } from '../../domain/types';
+ import type { EdgeGeometry } from '../../geometry/layout';
+ import { formatInches } from '../../pricing/format';
+ import type { Selection } from '../drawing/selection';
+@@ -6,6 +6,10 @@
+ import { EdgeControls } from './EdgeControls';
+ 
+ interface Props {
++  piece: PieceId;
++  title: string;
++  /** Island edges default to finished when no config exists. */
++  finishedByDefault: boolean;
+   edges: EdgeGeometry[];
+   configs: EdgeConfig[];
+   config: PricingConfig;
+@@ -15,22 +19,22 @@
+   onSetAllFinished: (profileId: string) => void;
+ }
+ 
+-export function EdgesSection({ edges, configs, config, selection, onSelect, onPatch, onSetAllFinished }: Props) {
++export function EdgesSection({ piece, title, finishedByDefault, edges, configs, config, selection, onSelect, onPatch, onSetAllFinished }: Props) {
+   const rows = edges.map((geometry) => ({
+     geometry,
+-    cfg: configs.find((c) => c.edgeId === geometry.id) ?? { edgeId: geometry.id, condition: geometry.wallByDefault ? 'wall' as const : 'exposed' as const, profileId: config.defaultEdgeProfileId },
++    cfg: configs.find((c) => c.edgeId === geometry.id) ?? { edgeId: geometry.id, condition: !finishedByDefault && geometry.wallByDefault ? 'wall' as const : 'exposed' as const, profileId: config.defaultEdgeProfileId },
+   }));
+   const finishedCount = rows.filter((r) => r.cfg.condition === 'exposed').length;
+   const finishedProfiles = new Set(rows.filter((r) => r.cfg.condition === 'exposed').map((r) => r.cfg.profileId));
+   const sharedProfile = finishedProfiles.size === 1 ? [...finishedProfiles][0] : '';
+ 
+   return (
+-    <Section title="Edges" id="edges">
++    <Section title={title} id={`edges-${piece}`}>
+       <p className="hint">Only finished edges are charged for a profile. Mark edges against a wall as “Wall”. Click an edge in the drawing to select it.</p>
+       <div className="field">
+-        <label htmlFor="all-edges">Profile for all finished edges</label>
++        <label htmlFor={`all-edges-${piece}`}>Profile for all finished edges</label>
+         <select
+-          id="all-edges"
++          id={`all-edges-${piece}`}
+           value={sharedProfile}
+           disabled={finishedCount === 0}
+           onChange={(e) => onSetAllFinished(e.target.value)}
+@@ -41,10 +45,10 @@
+       </div>
+       <ul className="edge-list">
+         {rows.map(({ geometry, cfg }) => {
+-          const selected = selection?.kind === 'edge' && selection.id === geometry.id;
++          const selected = selection?.kind === 'edge' && selection.piece === piece && selection.id === geometry.id;
+           return (
+             <li key={geometry.id} className={selected ? 'selected' : ''}>
+-              <button type="button" className="edge-name" aria-pressed={selected} onClick={() => onSelect({ kind: 'edge', id: geometry.id })}>
++              <button type="button" className="edge-name" aria-pressed={selected} onClick={() => onSelect({ kind: 'edge', piece, id: geometry.id })}>
+                 <span>{geometry.label}</span>
+                 <span className="muted">{formatInches(geometry.length)}</span>
+               </button>
+
+--- a/frontend/src/components/panels/EstimatePanel.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/panels/EstimatePanel.tsx	2026-12-01 10:44:04.239709811 +0000
+@@ -26,7 +26,7 @@
+         <span className="estimate-label">Estimated total</span>
+         <span className="estimate-amount">{money(estimate.total)}</span>
+         <span className="estimate-sub">
+-          {formatNumber(estimate.areaSqFt)} sq ft · {formatNumber(estimate.exposedEdgeLinearFeet)} lin ft finished edge · incl. {formatNumber(estimate.taxRatePercent)}% tax
++          {formatNumber(estimate.areaSqFt)} sq ft{estimate.pieces.length > 1 ? ` (${estimate.pieces.map((p) => `${p.label.toLowerCase()} ${formatNumber(p.areaSqFt)}`).join(' + ')})` : ''} · {formatNumber(estimate.exposedEdgeLinearFeet)} lin ft finished edge · incl. {formatNumber(estimate.taxRatePercent)}% tax
+         </span>
+       </div>
+ 
+
+--- a/frontend/src/components/panels/IslandSection.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/panels/IslandSection.tsx	2026-12-01 10:44:04.241836674 +0000
+@@ -0,0 +1,64 @@
++import { Plus, Trash2 } from 'lucide-react';
++import { useState } from 'react';
++import type { DimensionKey, IslandPiece, Layout } from '../../domain/types';
++import { WALKWAY_MIN, islandOverlapsCounter } from '../../geometry/pieces';
++import { validateLayout } from '../../geometry/validation';
++import { NumberField } from '../ui/NumberField';
++import { Section } from '../ui/Section';
++import { dimensionInputId } from './ShapeSection';
++
++interface Props {
++  island?: IslandPiece;
++  mainLayout: Layout;
++  /** Shortest distance between island and counter, in inches. */
++  clearance: number | null;
++  onAdd: () => boolean;
++  onRemove: () => void;
++  onDimension: (key: DimensionKey, value: number) => void;
++  onPosition: (x: number, y: number) => void;
++}
++
++export function IslandSection({ island, mainLayout, clearance, onAdd, onRemove, onDimension, onPosition }: Props) {
++  const [notice, setNotice] = useState<string | null>(null);
++
++  if (!island) {
++    return (
++      <Section title="Island" id="island">
++        <p className="hint">Add a separate, freestanding island counter, for example in the open space of an L or U. Cutouts such as a sink or cooktop can then go on the island.</p>
++        <button type="button" className="btn-add wide" onClick={() => setNotice(onAdd() ? null : 'No room found for an island.')}>
++          <Plus size={14} aria-hidden="true" /> Add island counter
++        </button>
++        <p className="notice" role="status">{notice}</p>
++      </Section>
++    );
++  }
++
++  const withIsland = (next: IslandPiece) => islandOverlapsCounter({ layout: mainLayout, edges: [], island: next });
++  const overlapMessage = 'Would overlap the counter.';
++  const validateSize = (key: DimensionKey) => (value: number) => {
++    const layout = { ...island.layout, [key]: value };
++    const issue = validateLayout(layout)[0]?.message;
++    return issue ?? (withIsland({ ...island, layout }) ? overlapMessage : null);
++  };
++  const validatePosition = (x: number, y: number) => {
++    if (y < 0) return 'Can’t be behind the counter’s back wall (use 0 or more).';
++    if (Math.abs(x) > 600 || y > 600) return 'Position is out of range.';
++    return withIsland({ ...island, x, y }) ? overlapMessage : null;
++  };
++  const tight = clearance !== null && clearance < WALKWAY_MIN;
++
++  return (
++    <Section title="Island" id="island" aside={<button type="button" className="link-btn" onClick={onRemove}><Trash2 size={13} aria-hidden="true" /> Remove island</button>}>
++      <div className="field-grid">
++        <NumberField id={dimensionInputId('width', 'island')} label="Width" value={island.layout.width} validate={validateSize('width')} onCommit={(v) => onDimension('width', v)} />
++        <NumberField id={dimensionInputId('depth', 'island')} label="Depth" value={island.layout.depth} validate={validateSize('depth')} onCommit={(v) => onDimension('depth', v)} />
++        <NumberField label="From counter’s left" value={island.x} validate={(v) => validatePosition(v, island.y)} onCommit={(v) => onPosition(v, island.y)} />
++        <NumberField label="From back wall" value={island.y} validate={(v) => validatePosition(island.x, v)} onCommit={(v) => onPosition(island.x, v)} />
++      </div>
++      <p className={`hint${tight ? ' warn' : ''}`}>
++        {clearance === null ? '' : `Nearest gap to the counter: ${+clearance.toFixed(1)} in${tight ? ` (walkways are usually at least ${WALKWAY_MIN} in)` : ''}.`}
++        {' '}Position is the island’s back-left corner, measured from the counter’s back-left corner. Drag the island in the drawing to move it.
++      </p>
++    </Section>
++  );
++}
+
+--- a/frontend/src/components/panels/ShapeSection.tsx	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/components/panels/ShapeSection.tsx	2026-12-01 10:44:04.240819978 +0000
+@@ -1,4 +1,4 @@
+-import type { DimensionKey, Layout, Placement, ShapeType } from '../../domain/types';
++import type { DimensionKey, Layout, PieceId, ShapeType } from '../../domain/types';
+ import { DIMENSION_FIELDS, SHAPE_LABELS, getDimension, setDimension } from '../../geometry/layout';
+ import { validateLayout } from '../../geometry/validation';
+ import { NumberField } from '../ui/NumberField';
+@@ -7,8 +7,8 @@
+ 
+ interface Props {
+   layout: Layout;
+-  placement: Placement;
+-  onPlacement: (placement: Placement) => void;
++  /** Extra rule from outside the shape itself (e.g. would overlap the island). Null when fine. */
++  conflict?: (key: DimensionKey, value: number) => string | null;
+   onShape: (shape: ShapeType) => void;
+   onDimension: (key: DimensionKey, value: number) => void;
+   onMirrored: (mirrored: boolean) => void;
+@@ -16,14 +16,14 @@
+ 
+ const SHAPES: ShapeType[] = ['rectangle', 'l-shape', 'u-shape'];
+ 
+-export function dimensionInputId(key: DimensionKey) {
+-  return `dim-${key}`;
++export function dimensionInputId(key: DimensionKey, piece: PieceId = 'main') {
++  return piece === 'main' ? `dim-${key}` : `dim-${piece}-${key}`;
+ }
+ 
+-export function ShapeSection({ layout, placement, onPlacement, onShape, onDimension, onMirrored }: Props) {
++export function ShapeSection({ layout, conflict, onShape, onDimension, onMirrored }: Props) {
+   const validate = (key: DimensionKey) => (value: number) => {
+     const issues = validateLayout(setDimension(layout, key, value));
+-    return (issues.find((i) => i.fields.includes(key)) ?? issues[0])?.message ?? null;
++    return (issues.find((i) => i.fields.includes(key)) ?? issues[0])?.message ?? conflict?.(key, value) ?? null;
+   };
+   return (
+     <Section title="Shape and dimensions" id="shape">
+@@ -43,12 +43,6 @@
+         ))}
+       </div>
+ 
+-      <div className="segmented small" role="radiogroup" aria-label="Placement">
+-        <button type="button" role="radio" aria-checked={placement === 'against-walls'} className={placement === 'against-walls' ? 'active' : ''} onClick={() => onPlacement('against-walls')}>Against walls</button>
+-        <button type="button" role="radio" aria-checked={placement === 'island'} className={placement === 'island' ? 'active' : ''} onClick={() => onPlacement('island')}>Island</button>
+-      </div>
+-      {placement === 'island' && <p className="hint">Freestanding: every edge starts as finished. You can still mark any edge as Wall.</p>}
+-
+       <div className="field-grid">
+         {DIMENSION_FIELDS[layout.shape].map((field) => (
+           <NumberField
+
+--- a/frontend/src/domain/types.ts	2026-11-30 10:02:54.000000000 +0000
++++ b/frontend/src/domain/types.ts	2026-12-01 10:44:04.242799619 +0000
+@@ -74,9 +74,14 @@
+   profileId: string;
+ }
+ 
+-/** A rectangular (or round) hole, positioned by its center in layout coordinates. */
++/** Which countertop piece something belongs to: the main counter or the separate island. */
++export type PieceId = 'main' | 'island';
++
++/** A rectangular (or round) hole, positioned by its center in its piece's own coordinates. */
+ export interface Cutout {
+   id: string;
++  /** Piece the cutout sits on. Absent (older quotes) means the main counter. */
++  piece?: PieceId;
+   typeId: string;
+   x: number;
+   y: number;
+@@ -85,12 +90,23 @@
+ }
+ 
+ /** Everything the salesperson chooses. This is the input to the pricing engine. */
+-/** "island" is freestanding: all perimeter edges start finished instead of against a wall. */
+-export type Placement = 'against-walls' | 'island';
++/**
++ * A separate, freestanding countertop (e.g. a kitchen island) next to the main counter.
++ * It reuses the rectangle geometry; `x`/`y` place its back-left corner in the main
++ * counter's coordinate system (origin = main counter's back-left corner, y grows
++ * away from the back wall). It has its own edge configuration and can hold cutouts.
++ */
++export interface IslandPiece {
++  layout: RectangleLayout;
++  x: number;
++  y: number;
++  edges: EdgeConfig[];
++}
+ 
+ export interface QuoteDesign {
+   layout: Layout;
+-  placement: Placement;
++  /** Optional separate island counter. Absent means the quote has only the main counter. */
++  island?: IslandPiece;
+   /** Per-quote override of the config's waste %. Absent means "use the default". */
+   wastePercentOverride?: number;
+   materialId: string;
+@@ -191,6 +207,8 @@
+   areaSqFt: number;
+   /** Waste % actually applied (the quote's override or the config default). */
+   wastePercent: number;
++  /** Area of each countertop piece (the totals above cover all pieces together). */
++  pieces: { id: PieceId; label: string; areaSqFt: number }[];
+   exposedEdgeLinearFeet: number;
+   items: LineItem[];
+   subtotal: number;
+
+--- a/frontend/src/geometry/pieces.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/geometry/pieces.test.ts	2026-12-01 10:44:04.245120715 +0000
+@@ -0,0 +1,71 @@
++import { describe, expect, it } from 'vitest';
++import type { LShapeLayout } from '../domain/types';
++import { defaultLayout } from './layout';
++import { DEFAULT_ISLAND_SIZE, findIslandPlacement, getLayoutRects, islandClearance, islandOverlapsCounter, rectGap, WALKWAY_MIN } from './pieces';
++import { polygonArea } from './layout';
++import { getOutline } from './layout';
++
++const area = (rects: { x0: number; y0: number; x1: number; y1: number }[]) => rects.reduce((s, r) => s + (r.x1 - r.x0) * (r.y1 - r.y0), 0);
++const edges = [] as never[];
++const design = (layout: ReturnType<typeof defaultLayout>, x: number, y: number, width = 60, depth = 36) =>
++  ({ layout, edges, island: { layout: { shape: 'rectangle' as const, width, depth }, x, y, edges } });
++
++describe('layout rectangles', () => {
++  it('decompose each shape into rectangles with the same total area as its outline', () => {
++    for (const layout of [defaultLayout('rectangle'), defaultLayout('l-shape'), { ...(defaultLayout('l-shape') as LShapeLayout), mirrored: true }, defaultLayout('u-shape')]) {
++      expect(area(getLayoutRects(layout))).toBeCloseTo(polygonArea(getOutline(layout)), 6);
++    }
++  });
++});
++
++describe('island vs counter', () => {
++  const rect = defaultLayout('rectangle'); // 96 x 25.5
++  it('measures the gap and detects overlap', () => {
++    expect(rectGap({ x0: 0, y0: 0, x1: 10, y1: 10 }, { x0: 20, y0: 0, x1: 30, y1: 10 })).toBe(10);
++    expect(islandClearance(design(rect, 10, 25.5 + 40))).toBeCloseTo(40);
++    expect(islandOverlapsCounter(design(rect, 10, 10))).toBe(true);
++    expect(islandOverlapsCounter(design(rect, 10, 25.5))).toBe(false); // touching is allowed
++    expect(islandClearance(design(rect, 10, 25.5))).toBe(0);
++  });
++  it('treats the empty corner of an L as free space but the leg as occupied', () => {
++    const l = defaultLayout('l-shape'); // 120x96, run 25.5, leg 25.5
++    expect(islandOverlapsCounter(design(l, 60, 50))).toBe(false);
++    expect(islandOverlapsCounter(design(l, 10, 50))).toBe(true); // on the leg
++    const mirrored = { ...(l as LShapeLayout), mirrored: true };
++    expect(islandOverlapsCounter(design(mirrored, 60, 50))).toBe(true); // leg is on the right now
++    expect(islandOverlapsCounter(design(mirrored, 10, 50))).toBe(false);
++  });
++  it('knows the opening of a U is free', () => {
++    const u = defaultLayout('u-shape'); // 144 x 108, legs 25.5, back 25.5
++    expect(islandOverlapsCounter(design(u, 40, 40))).toBe(false);
++    expect(islandOverlapsCounter(design(u, 10, 40))).toBe(true);
++  });
++});
++
++describe('findIslandPlacement', () => {
++  it.each(['rectangle', 'l-shape', 'u-shape'] as const)('finds a non-overlapping spot at least 12 in from the counter for %s', (shape) => {
++    const layout = defaultLayout(shape);
++    const spot = findIslandPlacement(layout, DEFAULT_ISLAND_SIZE)!;
++    const d = design(layout, spot.x, spot.y);
++    expect(islandOverlapsCounter(d)).toBe(false);
++    expect(islandClearance(d)!).toBeGreaterThanOrEqual(12);
++  });
++  it('gives a full walkway in front of a straight run and in a roomy U', () => {
++    const rect = findIslandPlacement(defaultLayout('rectangle'), DEFAULT_ISLAND_SIZE)!;
++    expect(islandClearance(design(defaultLayout('rectangle'), rect.x, rect.y))!).toBeGreaterThanOrEqual(WALKWAY_MIN);
++    const roomy = { ...defaultLayout('u-shape'), width: 200, depth: 140 } as ReturnType<typeof defaultLayout>;
++    const spot = findIslandPlacement(roomy, DEFAULT_ISLAND_SIZE)!;
++    expect(islandClearance(design(roomy, spot.x, spot.y))!).toBeGreaterThanOrEqual(WALKWAY_MIN);
++  });
++  it('puts the island inside the U opening when it fits', () => {
++    const u = defaultLayout('u-shape');
++    const spot = findIslandPlacement(u, DEFAULT_ISLAND_SIZE)!;
++    expect(spot.y).toBeLessThan(u.depth);
++    expect(spot.x).toBeGreaterThan(25.5);
++  });
++  it('relaxes the walkway rather than failing when space is tight', () => {
++    const tight = { ...defaultLayout('u-shape'), width: 120 } as ReturnType<typeof defaultLayout>; // opening 69
++    const spot = findIslandPlacement(tight, { width: 60, depth: 36 })!;
++    expect(islandOverlapsCounter(design(tight, spot.x, spot.y))).toBe(false);
++  });
++});
+
+--- a/frontend/src/geometry/pieces.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/geometry/pieces.ts	2026-12-01 10:44:04.244048433 +0000
+@@ -0,0 +1,139 @@
++/**
++ * Countertop pieces: the main counter (rectangle / L / U) plus an optional
++ * separate island. Pure geometry shared by the drawing, validation and pricing.
++ */
++import type { Cutout, EdgeConfig, Layout, PieceId, Point, QuoteDesign } from '../domain/types';
++import type { Rect } from './validation';
++
++/** Walkways between an island and the counter are usually at least this wide (inches). */
++export const WALKWAY_MIN = 36;
++/** Least gap we will place an island at automatically. Below WALKWAY_MIN the design shows a warning. */
++const MIN_GAP = 12;
++export const DEFAULT_ISLAND_SIZE = { width: 60, depth: 36 };
++
++export interface Piece {
++  id: PieceId;
++  label: string;
++  layout: Layout;
++  /** Position of the piece's back-left corner in room (main counter) coordinates. */
++  origin: Point;
++  edges: EdgeConfig[];
++  /** When an edge has no saved config: island edges default to finished, the counter follows its wall defaults. */
++  finishedByDefault: boolean;
++}
++
++export function getPieces(design: Pick<QuoteDesign, 'layout' | 'edges' | 'island'>): Piece[] {
++  const main: Piece = { id: 'main', label: 'Counter', layout: design.layout, origin: { x: 0, y: 0 }, edges: design.edges, finishedByDefault: false };
++  if (!design.island) return [main];
++  const { island } = design;
++  return [main, { id: 'island', label: 'Island', layout: island.layout, origin: { x: island.x, y: island.y }, edges: island.edges, finishedByDefault: true }];
++}
++
++export const pieceOf = (cutout: Pick<Cutout, 'piece'>): PieceId => cutout.piece ?? 'main';
++
++export function cutoutsOnPiece(cutouts: Cutout[], piece: PieceId): Cutout[] {
++  return cutouts.filter((c) => pieceOf(c) === piece);
++}
++
++/** Splits a (rectilinear) layout into non-overlapping rectangles, in its own coordinates. */
++export function getLayoutRects(layout: Layout): Rect[] {
++  switch (layout.shape) {
++    case 'rectangle':
++      return [{ x0: 0, y0: 0, x1: layout.width, y1: layout.depth }];
++    case 'l-shape': {
++      const rects = [
++        { x0: 0, y0: 0, x1: layout.width, y1: layout.runDepth },
++        { x0: 0, y0: layout.runDepth, x1: layout.legWidth, y1: layout.depth },
++      ];
++      return layout.mirrored ? rects.map((r) => ({ x0: layout.width - r.x1, y0: r.y0, x1: layout.width - r.x0, y1: r.y1 })) : rects;
++    }
++    case 'u-shape': {
++      const { width: w, depth: d, backDepth: b, leftLegWidth: l, rightLegWidth: r } = layout;
++      return [
++        { x0: 0, y0: 0, x1: w, y1: b },
++        { x0: 0, y0: b, x1: l, y1: d },
++        { x0: w - r, y0: b, x1: w, y1: d },
++      ];
++    }
++  }
++}
++
++export function getPieceRects(piece: Pick<Piece, 'layout' | 'origin'>): Rect[] {
++  return getLayoutRects(piece.layout).map((r) => ({ x0: r.x0 + piece.origin.x, y0: r.y0 + piece.origin.y, x1: r.x1 + piece.origin.x, y1: r.y1 + piece.origin.y }));
++}
++
++const EPS = 1e-6;
++
++function overlapsArea(a: Rect, b: Rect): boolean {
++  return a.x0 < b.x1 - EPS && a.x1 > b.x0 + EPS && a.y0 < b.y1 - EPS && a.y1 > b.y0 + EPS;
++}
++
++/** Straight-line gap between two rectangles (0 when touching). */
++export function rectGap(a: Rect, b: Rect): number {
++  const dx = Math.max(0, a.x0 - b.x1, b.x0 - a.x1);
++  const dy = Math.max(0, a.y0 - b.y1, b.y0 - a.y1);
++  return Math.hypot(dx, dy);
++}
++
++function between(counter: Rect[], island: Rect[]) {
++  let overlap = false;
++  let gap = Infinity;
++  for (const a of counter) {
++    for (const b of island) {
++      if (overlapsArea(a, b)) overlap = true;
++      gap = Math.min(gap, rectGap(a, b));
++    }
++  }
++  return { overlap, gap };
++}
++
++/** True when the island covers part of the main counter. */
++export function islandOverlapsCounter(design: Pick<QuoteDesign, 'layout' | 'edges' | 'island'>): boolean {
++  const [main, island] = getPieces(design);
++  return island ? between(getPieceRects(main), getPieceRects(island)).overlap : false;
++}
++
++/** Shortest distance (inches) between the island and the counter, or null with no island. */
++export function islandClearance(design: Pick<QuoteDesign, 'layout' | 'edges' | 'island'>): number | null {
++  const [main, island] = getPieces(design);
++  return island ? between(getPieceRects(main), getPieceRects(island)).gap : null;
++}
++
++/** Where an island naturally goes: in the open corner/opening, or in front of a straight run. */
++function preferredCenter(main: Layout, size: { width: number; depth: number }): Point {
++  switch (main.shape) {
++    case 'rectangle':
++      return { x: main.width / 2, y: main.depth + WALKWAY_MIN + size.depth / 2 };
++    case 'l-shape': {
++      const x = (main.legWidth + main.width) / 2;
++      return { x: main.mirrored ? main.width - x : x, y: (main.runDepth + main.depth) / 2 };
++    }
++    case 'u-shape':
++      return { x: (main.leftLegWidth + main.width - main.rightLegWidth) / 2, y: (main.backDepth + main.depth) / 2 };
++  }
++}
++
++/**
++ * Finds a spot for an island of the given size that does not overlap the counter,
++ * closest to the open space of the layout (the centre of a U's opening or an L's
++ * open corner, or in front of a straight run), keeping at least 12 in from the
++ * counter. Tight fits are allowed but flagged by the walkway warning.
++ * Returns the island's back-left corner.
++ */
++export function findIslandPlacement(main: Layout, size: { width: number; depth: number }): Point | null {
++  const target = preferredCenter(main, size);
++  const counter = getLayoutRects(main);
++  for (const walkway of [MIN_GAP, 0]) {
++    let best: { point: Point; distance: number } | null = null;
++    for (let x = 0; x <= main.width + 96; x += 2) {
++      for (let y = 0; y <= main.depth + 200; y += 2) {
++        const distance = Math.hypot(x + size.width / 2 - target.x, y + size.depth / 2 - target.y);
++        if (best && distance >= best.distance) continue;
++        const { overlap, gap } = between(counter, [{ x0: x, y0: y, x1: x + size.width, y1: y + size.depth }]);
++        if (!overlap && gap >= walkway) best = { point: { x, y }, distance };
++      }
++    }
++    if (best) return best.point;
++  }
++  return null;
++}
+
+--- a/frontend/src/geometry/validation.ts	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/geometry/validation.ts	2026-12-01 10:44:04.246118001 +0000
+@@ -141,6 +141,11 @@
+ 
+ export type CutoutProblem = 'outside' | 'overlap';
+ 
++export const CUTOUT_PROBLEM_TEXT: Record<CutoutProblem, string> = {
++  outside: 'Must stay inside the countertop, at least 1 in from the edges.',
++  overlap: 'Overlaps another cutout.',
++};
++
+ export function getCutoutProblem(cutout: Cutout, layout: Layout, others: Cutout[]): CutoutProblem | null {
+   const rect = cutoutRect(cutout);
+   const inflated: Rect = {
+
+--- a/frontend/src/pages/JobPage.tsx	2026-11-30 10:02:54.000000000 +0000
++++ b/frontend/src/pages/JobPage.tsx	2026-12-01 10:44:04.247078055 +0000
+@@ -40,9 +40,10 @@
+ 
+ function resolveInitial(jobMaterial: string, materials: Material[], config: PricingConfig, quote: Quote | null): { design: QuoteDesign; quote: Quote | null } {
+   if (quote) {
+-    const { layout, materialId, edges, cutouts, enabledChargeIds, notes, placement, wastePercentOverride } = quote;
+-    // Quotes saved before placement/waste existed fall back to the defaults.
+-    const design: QuoteDesign = { layout, materialId, edges, cutouts, enabledChargeIds, notes: notes ?? '', placement: placement ?? 'against-walls' };
++    const { layout, island, materialId, edges, cutouts, enabledChargeIds, notes, wastePercentOverride } = quote;
++    // Fields added later (island, waste override) are optional so older saved quotes still load.
++    const design: QuoteDesign = { layout, materialId, edges, cutouts, enabledChargeIds, notes: notes ?? '' };
++    if (island) design.island = island;
+     if (wastePercentOverride !== undefined) design.wastePercentOverride = wastePercentOverride;
+     return { design, quote };
+   }
+
+--- a/frontend/src/pricing/calculateEstimate.test.ts	2026-11-30 10:02:54.000000000 +0000
++++ b/frontend/src/pricing/calculateEstimate.test.ts	2026-12-01 10:44:04.249103642 +0000
+@@ -121,6 +121,59 @@
+     expect(bad.issues.join(' ')).toMatch(/waste/i);
+   });
+ 
++  describe('with an island', () => {
++    const island = { layout: { shape: 'rectangle' as const, width: 60, depth: 36 }, x: 0, y: 80, edges: [] as EdgeConfig[] };
++    const withIsland: PricingInput = { ...base, island };
++
++    it('adds the island area to material, waste and fabrication', () => {
++      const est = calculateEstimate(withIsland, ctx);
++      expect(est.pieces).toEqual([
++        { id: 'main', label: 'Counter', areaSqFt: 16 },
++        { id: 'island', label: 'Island', areaSqFt: 15 },
++      ]);
++      expect(est.areaSqFt).toBe(31);
++      expect(item(est, 'material')).toMatchObject({ quantity: 31, amount: 31 * 58 });
++      expect(item(est, 'material')?.detail).toMatch(/Counter 16 sq ft \+ Island 15 sq ft/);
++      expect(item(est, 'fabrication')).toMatchObject({ quantity: 31, amount: 31 * 28 });
++    });
++
++    it('finishes every island edge by default and counts them with the counter edges', () => {
++      const est = calculateEstimate(withIsland, ctx);
++      // counter: 12 lf exposed (back is a wall); island: 2*(60+36)=192 in = 16 lf, all finished
++      expect(est.exposedEdgeLinearFeet).toBe(28);
++      expect(item(est, 'edge:eased')?.detail).toMatch(/Island front/);
++    });
++
++    it('prices island edges by their own profile and skips island wall edges', () => {
++      const custom = {
++        ...withIsland,
++        island: {
++          ...island,
++          edges: [
++            { edgeId: 'back', condition: 'wall' as const, profileId: 'eased' },
++            { edgeId: 'front', condition: 'exposed' as const, profileId: 'ogee' },
++            { edgeId: 'left', condition: 'exposed' as const, profileId: 'eased' },
++            { edgeId: 'right', condition: 'exposed' as const, profileId: 'eased' },
++          ],
++        },
++      };
++      const est = calculateEstimate(custom, ctx);
++      expect(item(est, 'edge:ogee')).toMatchObject({ quantity: 5, rate: 24, amount: 120 }); // 60 in
++      expect(est.exposedEdgeLinearFeet).toBe(12 + (60 + 36 + 36) / 12);
++    });
++
++    it('prices cutouts on the island like any other', () => {
++      const est = calculateEstimate({ ...withIsland, cutouts: [{ id: 'a', piece: 'island', typeId: 'cooktop', x: 30, y: 18, width: 30, depth: 21 }] }, ctx);
++      expect(item(est, 'cutout:cooktop')).toMatchObject({ quantity: 1, amount: 120 });
++    });
++
++    it('is unchanged when there is no island', () => {
++      const est = calculateEstimate(base, ctx);
++      expect(est.pieces).toHaveLength(1);
++      expect(item(est, 'material')?.detail).not.toMatch(/Island/);
++    });
++  });
++
+   it('responds to a changed rate in the config', () => {
+     const config: PricingConfig = { ...EXAMPLE_PRICING, wastePercent: 0, taxRatePercent: 0, fabricationRatePerSqFt: 0 };
+     const est = calculateEstimate(base, { config, materials: EXAMPLE_MATERIALS });
+
+--- a/frontend/src/pricing/calculateEstimate.ts	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/pricing/calculateEstimate.ts	2026-12-01 10:44:04.248008398 +0000
+@@ -18,6 +18,10 @@
+  *                 (installation, template, delivery, ...)
+  *   Tax           subtotal x tax rate
+  *
++ * Pieces: the main counter and an optional island are priced together: their areas
++ *   add up for material/waste/fabrication/installation, and each piece's exposed
++ *   edges are charged by profile. Cutouts are priced the same on either piece.
++ *
+  * Assumptions:
+  *   - Area is the gross outline area; cutouts are NOT deducted (the removed
+  *     stone is not resold, and fabrication still handles the full piece).
+@@ -34,13 +38,14 @@
+   QuoteDesign,
+ } from '../domain/types';
+ import { getAreaSqFt, getEdges } from '../geometry/layout';
++import { getPieces } from '../geometry/pieces';
+ 
+ export interface PricingContext {
+   config: PricingConfig;
+   materials: Material[];
+ }
+ 
+-export type PricingInput = Pick<QuoteDesign, 'layout' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds' | 'wastePercentOverride'>;
++export type PricingInput = Pick<QuoteDesign, 'layout' | 'island' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds' | 'wastePercentOverride'>;
+ 
+ export const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+ const round2 = roundMoney;
+@@ -49,7 +54,9 @@
+   const issues: string[] = [];
+   const items: LineItem[] = [];
+ 
+-  const areaSqFt = round2(getAreaSqFt(input.layout));
++  const pieces = getPieces(input);
++  const pieceAreas = pieces.map((piece) => ({ id: piece.id, label: piece.label, areaSqFt: round2(getAreaSqFt(piece.layout)) }));
++  const areaSqFt = round2(pieces.reduce((sum, piece) => sum + getAreaSqFt(piece.layout), 0));
+   let wastePercent = config.wastePercent;
+   if (input.wastePercentOverride !== undefined) {
+     if (Number.isFinite(input.wastePercentOverride) && input.wastePercentOverride >= 0) wastePercent = input.wastePercentOverride;
+@@ -61,7 +68,7 @@
+   // Material (supply only)
+   if (material) {
+     items.push(line('material', 'material', `${material.name} slab`, areaSqFt, 'sqft', material.ratePerSqFt, {
+-      detail: 'Supply only. Fabrication and installation are charged separately below.',
++      detail: `${pieces.length > 1 ? `${pieceAreas.map((p) => `${p.label} ${p.areaSqFt} sq ft`).join(' + ')}. ` : ''}Supply only. Fabrication and installation are charged separately below.`,
+     }));
+     // Waste
+     const wasteSqFt = round2((areaSqFt * wastePercent) / 100);
+@@ -80,16 +87,18 @@
+   // Edge profiles: only exposed edges count.
+   const exposedByProfile = new Map<string, { inches: number; labels: string[] }>();
+   let exposedInches = 0;
+-  for (const edge of getEdges(input.layout)) {
+-    const chosen = input.edges.find((e) => e.edgeId === edge.id);
+-    const condition = chosen?.condition ?? (edge.wallByDefault ? 'wall' : 'exposed');
+-    if (condition !== 'exposed') continue;
+-    const profileId = chosen?.profileId ?? config.defaultEdgeProfileId;
+-    const entry = exposedByProfile.get(profileId) ?? { inches: 0, labels: [] };
+-    entry.inches += edge.length;
+-    entry.labels.push(edge.label);
+-    exposedByProfile.set(profileId, entry);
+-    exposedInches += edge.length;
++  for (const piece of pieces) {
++    for (const edge of getEdges(piece.layout)) {
++      const chosen = piece.edges.find((e) => e.edgeId === edge.id);
++      const defaultCondition = piece.finishedByDefault || !edge.wallByDefault ? 'exposed' : 'wall';
++      if ((chosen?.condition ?? defaultCondition) !== 'exposed') continue;
++      const profileId = chosen?.profileId ?? config.defaultEdgeProfileId;
++      const entry = exposedByProfile.get(profileId) ?? { inches: 0, labels: [] };
++      entry.inches += edge.length;
++      entry.labels.push(pieces.length > 1 ? `${piece.label} ${edge.label.toLowerCase()}` : edge.label);
++      exposedByProfile.set(profileId, entry);
++      exposedInches += edge.length;
++    }
+   }
+   for (const profile of config.edgeProfiles) {
+     const entry = exposedByProfile.get(profile.id);
+@@ -127,6 +136,7 @@
+   return {
+     currency: config.currency,
+     areaSqFt,
++    pieces: pieceAreas,
+     wastePercent,
+     exposedEdgeLinearFeet: round2(exposedInches / 12),
+     items,
+
+--- a/frontend/src/state/designIssues.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/state/designIssues.ts	2026-12-01 10:44:04.250082698 +0000
+@@ -0,0 +1,27 @@
++import type { PricingConfig, QuoteDesign } from '../domain/types';
++import { CUTOUT_PROBLEM_TEXT, getCutoutProblem } from '../geometry/validation';
++import { WALKWAY_MIN, cutoutsOnPiece, getPieces, islandClearance, islandOverlapsCounter } from '../geometry/pieces';
++
++/** Human-readable problems with the design itself (not with pricing). Empty when all is well. */
++export function getDesignIssues(design: QuoteDesign, config: PricingConfig): string[] {
++  const issues: string[] = [];
++  for (const piece of getPieces(design)) {
++    const here = cutoutsOnPiece(design.cutouts, piece.id);
++    for (const cutout of here) {
++      const problem = getCutoutProblem(cutout, piece.layout, here);
++      if (!problem) continue;
++      const name = config.cutoutTypes.find((t) => t.id === cutout.typeId)?.name ?? 'Cutout';
++      issues.push(`${name}${piece.id === 'island' ? ' (island)' : ''}: ${CUTOUT_PROBLEM_TEXT[problem]}`);
++    }
++  }
++  if (design.island) {
++    if (islandOverlapsCounter(design)) issues.push('The island overlaps the counter. Move or resize it.');
++    else {
++      const gap = islandClearance(design);
++      if (gap !== null && gap < WALKWAY_MIN) {
++        issues.push(`Only ${+gap.toFixed(1)} in between the island and the counter. Walkways are usually at least ${WALKWAY_MIN} in.`);
++      }
++    }
++  }
++  return issues;
++}
+
+--- a/frontend/src/state/designOperations.test.ts	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/state/designOperations.test.ts	2026-12-01 10:44:04.252163034 +0000
+@@ -1,57 +1,108 @@
+ import { describe, expect, it } from 'vitest';
+ import { EXAMPLE_PRICING as config, EXAMPLE_MATERIALS } from '../services/mock/catalogData';
+ import { calculateEstimate } from '../pricing/calculateEstimate';
+-import { getEdges } from '../geometry/layout';
+-import { createInitialDesign, changeShape, setPlacement, setWastePercent, ISLAND_RECTANGLE, patchEdge } from './designOperations';
++import { DEFAULT_ISLAND_SIZE, islandClearance, islandOverlapsCounter, pieceOf } from '../geometry/pieces';
++import { defaultLayout } from '../geometry/layout';
++import { getCutoutProblem } from '../geometry/validation';
++import {
++  addCutout, addIsland, changeShape, createInitialDesign, moveCutoutToPiece, patchEdge, removeIsland,
++  setProfileOnExposedEdges, setWastePercent, withDimension,
++} from './designOperations';
+ 
+ const ctx = { config, materials: EXAMPLE_MATERIALS };
+ const wallCount = (d: ReturnType<typeof createInitialDesign>) => d.edges.filter((e) => e.condition === 'wall').length;
+ 
+-describe('island preset', () => {
+-  it('starts against walls with the shape defaults', () => {
+-    const d = createInitialDesign(config, 'quartz');
+-    expect(d.placement).toBe('against-walls');
+-    expect(wallCount(d)).toBe(1); // rectangle: back only
+-  });
+-
+-  it('makes every perimeter edge finished and swaps the stock rectangle for an island size', () => {
+-    const d = setPlacement(createInitialDesign(config, 'quartz'), 'island', config);
+-    expect(d.placement).toBe('island');
+-    expect(wallCount(d)).toBe(0);
+-    expect(d.edges).toHaveLength(4);
+-    expect(d.layout).toMatchObject({ shape: 'rectangle', ...ISLAND_RECTANGLE });
+-  });
++const withIsland = (d = createInitialDesign(config, 'quartz')) => addIsland(d, config)!;
++const on = (d: ReturnType<typeof createInitialDesign>, piece: 'main' | 'island') => d.cutouts.filter((c) => pieceOf(c) === piece);
+ 
+-  it('keeps custom dimensions when switching placement', () => {
++describe('island as a separate piece', () => {
++  it('leaves the counter unchanged and adds a separate, fully finished island', () => {
+     const base = createInitialDesign(config, 'quartz');
+-    const custom = { ...base, layout: { shape: 'rectangle' as const, width: 100, depth: 30 } };
+-    expect(setPlacement(custom, 'island', config).layout).toMatchObject({ width: 100, depth: 30 });
+-  });
+-
+-  it('applies to L and U shapes too, and persists through shape changes', () => {
+-    let d = setPlacement(createInitialDesign(config, 'quartz'), 'island', config);
+-    d = changeShape(d, 'u-shape', config);
+-    expect(d.edges).toHaveLength(8);
+-    expect(wallCount(d)).toBe(0);
+-  });
+-
+-  it('returns to wall defaults when switched back', () => {
+-    const island = setPlacement(createInitialDesign(config, 'quartz'), 'island', config);
+-    const back = setPlacement(island, 'against-walls', config);
+-    expect(wallCount(back)).toBe(1);
+-    expect(back.layout).toMatchObject({ width: 96, depth: 25.5 });
+-  });
+-
+-  it('still allows individual edges to be changed and priced', () => {
+-    let d = setPlacement(createInitialDesign(config, 'quartz'), 'island', config);
+-    const perimeterFt = getEdges(d.layout).reduce((s, e) => s + e.length, 0) / 12;
+-    expect(calculateEstimate(d, ctx).exposedEdgeLinearFeet).toBeCloseTo(perimeterFt, 2);
+-
+-    d = patchEdge(d, 'front', { profileId: 'ogee' });
+-    d = patchEdge(d, 'back', { condition: 'wall' });
+-    const est = calculateEstimate(d, ctx);
+-    expect(est.items.find((i) => i.id === 'edge:ogee')).toMatchObject({ quantity: 7 }); // 84 in
+-    expect(est.exposedEdgeLinearFeet).toBeCloseTo(perimeterFt - 7, 2);
++    const d = withIsland(base);
++    expect(d.layout).toEqual(base.layout);
++    expect(d.edges).toEqual(base.edges); // counter keeps its wall edge
++    expect(wallCount(d)).toBe(1);
++    expect(d.island!.layout).toMatchObject({ shape: 'rectangle', ...DEFAULT_ISLAND_SIZE });
++    expect(d.island!.edges).toHaveLength(4);
++    expect(d.island!.edges.every((e) => e.condition === 'exposed')).toBe(true);
++    expect(islandOverlapsCounter(d)).toBe(false);
++  });
++
++  it('places the island in the open space of an L and a U, not on top of the counter', () => {
++    for (const shape of ['l-shape', 'u-shape'] as const) {
++      const d = withIsland(changeShape(createInitialDesign(config, 'quartz'), shape, config));
++      expect(islandOverlapsCounter(d)).toBe(false);
++      expect(d.island!.y).toBeGreaterThanOrEqual(0);
++    }
++    // U-shape with a roomy opening: the island sits inside the U
++    const u = { ...createInitialDesign(config, 'quartz'), layout: defaultLayout('u-shape') };
++    const d = withIsland(u);
++    expect(d.island!.y).toBeLessThan(u.layout.depth);
++    expect(islandClearance(d)!).toBeGreaterThanOrEqual(12); // inside the opening; walkway warning may apply
++  });
++
++  it('edits island edges independently of the counter', () => {
++    let d = withIsland();
++    d = patchEdge(d, 'island', 'front', { profileId: 'ogee' });
++    d = patchEdge(d, 'island', 'back', { condition: 'wall' });
++    expect(d.island!.edges.find((e) => e.edgeId === 'front')!.profileId).toBe('ogee');
++    expect(d.island!.edges.find((e) => e.edgeId === 'back')!.condition).toBe('wall');
++    expect(d.edges.find((e) => e.edgeId === 'front')!.profileId).toBe('eased');
++    d = setProfileOnExposedEdges(d, 'island', 'bevel');
++    expect(d.island!.edges.filter((e) => e.condition === 'exposed').every((e) => e.profileId === 'bevel')).toBe(true);
++    expect(d.edges.every((e) => e.profileId === 'eased')).toBe(true);
++  });
++
++  it('resizes the island without touching the counter', () => {
++    const d = withDimension(withIsland(), 'island', 'width', 72);
++    expect(d.island!.layout.width).toBe(72);
++    expect(d.layout).toMatchObject({ width: 96 });
++  });
++
++  it('puts cutouts on either piece and can move one between them', () => {
++    let d = withDimension(withIsland(), 'island', 'width', 96); // wide enough for a cooktop and a sink
++    expect(on(d, 'main')).toHaveLength(1); // default sink is on the counter
++    d = addCutout(d, 'cooktop', config, 'island')!;
++    expect(on(d, 'island')).toHaveLength(1);
++    const cooktop = on(d, 'island')[0];
++    expect(getCutoutProblem(cooktop, d.island!.layout, on(d, 'island'))).toBeNull();
++
++    const sink = on(d, 'main')[0];
++    d = moveCutoutToPiece(d, sink.id, 'island')!;
++    expect(on(d, 'main')).toHaveLength(0);
++    expect(on(d, 'island')).toHaveLength(2);
++    const [a, b] = on(d, 'island');
++    expect(getCutoutProblem(a, d.island!.layout, on(d, 'island'))).toBeNull();
++    expect(getCutoutProblem(b, d.island!.layout, on(d, 'island'))).toBeNull();
++  });
++
++  it('refuses to place a cutout where there is no room', () => {
++    const d = withDimension(withIsland(), 'island', 'width', 12);
++    expect(addCutout(d, 'cooktop', config, 'island')).toBeNull();
++    // a second 30 in cutout does not fit on a 60 in island that already has one
++    const full = addCutout(withIsland(), 'cooktop', config, 'island')!;
++    expect(moveCutoutToPiece(full, full.cutouts.find((c) => pieceOf(c) === 'main')!.id, 'island')).toBeNull();
++  });
++
++  it('removing the island also removes its cutouts', () => {
++    const d = removeIsland(addCutout(withIsland(), 'cooktop', config, 'island')!);
++    expect(d.island).toBeUndefined();
++    expect(on(d, 'island')).toHaveLength(0);
++    expect(on(d, 'main')).toHaveLength(1);
++  });
++
++  it('relocates the island if a new counter shape would cover it', () => {
++    const base = withIsland(createInitialDesign(config, 'quartz'));
++    // force an overlap, then change shape: the island must end up clear of the counter
++    const overlapping = { ...base, island: { ...base.island!, x: 0, y: 0 } };
++    const next = changeShape(overlapping, 'u-shape', config);
++    expect(islandOverlapsCounter(next)).toBe(false);
++  });
++
++  it('survives a JSON round trip (save/reload)', () => {
++    const d = addCutout(withIsland(), 'cooktop', config, 'island')!;
++    const reloaded = JSON.parse(JSON.stringify(d));
++    expect(calculateEstimate(reloaded, ctx).total).toBe(calculateEstimate(d, ctx).total);
+   });
+ });
+ 
+
+--- a/frontend/src/state/designOperations.ts	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/state/designOperations.ts	2026-12-01 10:44:04.251065495 +0000
+@@ -7,20 +7,21 @@
+   Cutout,
+   DimensionKey,
+   EdgeConfig,
+-  Layout,
+-  Placement,
++  PieceId,
+   PricingConfig,
+   QuoteDesign,
++  RectangleLayout,
+   ShapeType,
+ } from '../domain/types';
+ import { convertLayout, defaultLayout, getEdgeDefinitions, setDimension } from '../geometry/layout';
++import { DEFAULT_ISLAND_SIZE, cutoutsOnPiece, findIslandPlacement, getPieces, islandOverlapsCounter, pieceOf } from '../geometry/pieces';
+ import { findCutoutPlacement, isLayoutValid } from '../geometry/validation';
+ 
+-/** Islands are freestanding, so every edge starts finished; otherwise wall edges follow the shape's defaults. */
+-export function defaultEdges(shape: ShapeType, profileId: string, placement: Placement = 'against-walls'): EdgeConfig[] {
++/** Counter edges follow the shape's wall defaults; `allFinished` (islands) makes every edge finished. */
++export function defaultEdges(shape: ShapeType, profileId: string, allFinished = false): EdgeConfig[] {
+   return getEdgeDefinitions(shape).map((def) => ({
+     edgeId: def.id,
+-    condition: placement === 'island' || !def.wallByDefault ? 'exposed' : 'wall',
++    condition: allFinished || !def.wallByDefault ? 'exposed' : 'wall',
+     profileId,
+   }));
+ }
+@@ -29,9 +30,8 @@
+   const layout = defaultLayout('rectangle');
+   const base: QuoteDesign = {
+     layout,
+-    placement: 'against-walls',
+     materialId,
+-    edges: defaultEdges(layout.shape, config.defaultEdgeProfileId, 'against-walls'),
++    edges: defaultEdges(layout.shape, config.defaultEdgeProfileId),
+     cutouts: [],
+     enabledChargeIds: config.optionalCharges.filter((c) => c.defaultEnabled).map((c) => c.id),
+     notes: '',
+@@ -39,31 +39,19 @@
+   return addCutout(base, 'sink-undermount', config) ?? base;
+ }
+ 
+-/** Changing shape resets edges (their ids mean different geometry) but keeps cutouts. */
++/** Changing shape resets the counter's edges (their ids mean different geometry) but keeps cutouts. */
+ export function changeShape(design: QuoteDesign, shape: ShapeType, config: PricingConfig): QuoteDesign {
+   if (design.layout.shape === shape) return design;
+   const layout = convertLayout(design.layout, shape, isLayoutValid);
+-  return { ...design, layout, edges: defaultEdges(shape, config.defaultEdgeProfileId, design.placement) };
++  const next: QuoteDesign = { ...design, layout, edges: defaultEdges(shape, config.defaultEdgeProfileId) };
++  // A new counter shape may now cover the island: move the island to open space.
++  return next.island && islandOverlapsCounter(next) ? relocateIsland(next) : next;
+ }
+ 
+-/** Typical freestanding island size, used only when the layout is still the stock wall rectangle. */
+-export const ISLAND_RECTANGLE = { width: 84, depth: 40 };
+-
+-/**
+- * Island preset: same geometry, but freestanding. All edges become finished.
+- * A stock-size rectangle swaps to a typical island size (and back); custom sizes are kept.
+- * Edges are reset by the preset; individual edges can still be changed afterwards.
+- */
+-export function setPlacement(design: QuoteDesign, placement: Placement, config: PricingConfig): QuoteDesign {
+-  if (design.placement === placement) return design;
+-  let layout = design.layout;
+-  if (layout.shape === 'rectangle') {
+-    const stock = defaultLayout('rectangle');
+-    const is = (size: { width: number; depth: number }) => layout.width === size.width && layout.depth === size.depth;
+-    if (placement === 'island' && is(stock)) layout = { ...layout, ...ISLAND_RECTANGLE };
+-    else if (placement === 'against-walls' && is(ISLAND_RECTANGLE)) layout = { ...layout, width: stock.width, depth: stock.depth };
+-  }
+-  return { ...design, placement, layout, edges: defaultEdges(layout.shape, config.defaultEdgeProfileId, placement) };
++function relocateIsland(design: QuoteDesign): QuoteDesign {
++  if (!design.island) return design;
++  const spot = findIslandPlacement(design.layout, design.island.layout);
++  return spot ? { ...design, island: { ...design.island, x: spot.x, y: spot.y } } : design;
+ }
+ 
+ /** Sets the quote's waste %. null (or the config default) clears the override. */
+@@ -74,11 +62,13 @@
+   return next;
+ }
+ 
+-export function withLayout(design: QuoteDesign, layout: Layout): QuoteDesign {
+-  return { ...design, layout };
+-}
++// ---------- Dimensions and edges (per piece) ----------
+ 
+-export function withDimension(design: QuoteDesign, key: DimensionKey, value: number): QuoteDesign {
++export function withDimension(design: QuoteDesign, piece: PieceId, key: DimensionKey, value: number): QuoteDesign {
++  if (piece === 'island') {
++    if (!design.island) return design;
++    return { ...design, island: { ...design.island, layout: setDimension(design.island.layout, key, value) as RectangleLayout } };
++  }
+   return { ...design, layout: setDimension(design.layout, key, value) };
+ }
+ 
+@@ -87,31 +77,73 @@
+   return { ...design, layout: { ...design.layout, mirrored } };
+ }
+ 
+-export function patchEdge(design: QuoteDesign, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>): QuoteDesign {
+-  return { ...design, edges: design.edges.map((e) => (e.edgeId === edgeId ? { ...e, ...patch } : e)) };
++function mapEdges(design: QuoteDesign, piece: PieceId, fn: (edges: EdgeConfig[]) => EdgeConfig[]): QuoteDesign {
++  if (piece === 'island') return design.island ? { ...design, island: { ...design.island, edges: fn(design.island.edges) } } : design;
++  return { ...design, edges: fn(design.edges) };
++}
++
++export function patchEdge(design: QuoteDesign, piece: PieceId, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>): QuoteDesign {
++  return mapEdges(design, piece, (edges) => edges.map((e) => (e.edgeId === edgeId ? { ...e, ...patch } : e)));
++}
++
++/** Sets the profile on every finished edge of a piece (wall edges are left alone). */
++export function setProfileOnExposedEdges(design: QuoteDesign, piece: PieceId, profileId: string): QuoteDesign {
++  return mapEdges(design, piece, (edges) => edges.map((e) => (e.condition === 'exposed' ? { ...e, profileId } : e)));
++}
++
++// ---------- Island ----------
++
++/** Adds a separate island counter in open space, all edges finished. Returns null if no spot exists. */
++export function addIsland(design: QuoteDesign, config: PricingConfig): QuoteDesign | null {
++  if (design.island) return design;
++  const layout: RectangleLayout = { shape: 'rectangle', ...DEFAULT_ISLAND_SIZE };
++  const spot = findIslandPlacement(design.layout, layout);
++  if (!spot) return null;
++  return { ...design, island: { layout, x: spot.x, y: spot.y, edges: defaultEdges('rectangle', config.defaultEdgeProfileId, true) } };
++}
++
++/** Removes the island and the cutouts that were on it. */
++export function removeIsland(design: QuoteDesign): QuoteDesign {
++  if (!design.island) return design;
++  const { island: _removed, ...rest } = design;
++  return { ...rest, cutouts: design.cutouts.filter((c) => pieceOf(c) !== 'island') };
+ }
+ 
+-/** Sets the profile on every exposed edge (wall edges are left alone). */
+-export function setProfileOnExposedEdges(design: QuoteDesign, profileId: string): QuoteDesign {
+-  return { ...design, edges: design.edges.map((e) => (e.condition === 'exposed' ? { ...e, profileId } : e)) };
++export function setIslandPosition(design: QuoteDesign, x: number, y: number): QuoteDesign {
++  return design.island ? { ...design, island: { ...design.island, x, y } } : design;
+ }
+ 
+-/** Adds a cutout at a free spot, or returns null when the countertop has no room. */
+-export function addCutout(design: QuoteDesign, typeId: string, config: PricingConfig): QuoteDesign | null {
++// ---------- Cutouts ----------
++
++/** Adds a cutout at a free spot on the given piece, or returns null when it has no room. */
++export function addCutout(design: QuoteDesign, typeId: string, config: PricingConfig, piece: PieceId = 'main'): QuoteDesign | null {
+   const type = config.cutoutTypes.find((t) => t.id === typeId);
+-  if (!type) return null;
++  const target = getPieces(design).find((p) => p.id === piece);
++  if (!type || !target) return null;
+   const size = { width: type.defaultWidth, depth: type.defaultDepth };
++  const here = cutoutsOnPiece(design.cutouts, piece);
+ 
+-  // A faucet hole belongs just behind a sink, if there is one.
+-  const sink = design.cutouts.find((c) => c.typeId.startsWith('sink'));
++  // A faucet hole belongs just behind a sink on the same piece, if there is one.
++  const sink = here.find((c) => c.typeId.startsWith('sink'));
+   const prefer = type.appearance === 'hole' && sink ? { x: sink.x, y: sink.y - sink.depth / 2 - 2.5 } : undefined;
+ 
+-  const spot = findCutoutPlacement(size, design.layout, design.cutouts, prefer);
++  const spot = findCutoutPlacement(size, target.layout, here, prefer);
+   if (!spot) return null;
+-  const cutout: Cutout = { id: newId('cut'), typeId, x: spot.x, y: spot.y, ...size };
++  const cutout: Cutout = { id: newId('cut'), piece, typeId, x: spot.x, y: spot.y, ...size };
+   return { ...design, cutouts: [...design.cutouts, cutout] };
+ }
+ 
++/** Moves a cutout to the other piece (e.g. the sink onto the island), at a free spot. Null if no room. */
++export function moveCutoutToPiece(design: QuoteDesign, id: string, piece: PieceId): QuoteDesign | null {
++  const cutout = design.cutouts.find((c) => c.id === id);
++  const target = getPieces(design).find((p) => p.id === piece);
++  if (!cutout || !target) return null;
++  if (pieceOf(cutout) === piece) return design;
++  const spot = findCutoutPlacement(cutout, target.layout, cutoutsOnPiece(design.cutouts, piece));
++  if (!spot) return null;
++  return { ...design, cutouts: design.cutouts.map((c) => (c.id === id ? { ...c, piece, x: spot.x, y: spot.y } : c)) };
++}
++
+ export function patchCutout(design: QuoteDesign, id: string, patch: Partial<Omit<Cutout, 'id'>>): QuoteDesign {
+   return { ...design, cutouts: design.cutouts.map((c) => (c.id === id ? { ...c, ...patch } : c)) };
+ }
+
+--- a/frontend/src/state/useQuoteEditor.ts	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/state/useQuoteEditor.ts	2026-12-01 10:44:04.253290945 +0000
+@@ -1,5 +1,5 @@
+ import { useCallback, useMemo, useReducer, useRef } from 'react';
+-import type { DimensionKey, EdgeConfig, Placement, PricingConfig, QuoteDesign, ShapeType } from '../domain/types';
++import type { DimensionKey, EdgeConfig, PieceId, PricingConfig, QuoteDesign, ShapeType } from '../domain/types';
+ import * as ops from './designOperations';
+ 
+ interface History {
+@@ -63,17 +63,32 @@
+   const actions = useMemo(
+     () => ({
+       setShape: (shape: ShapeType) => edit((d) => ops.changeShape(d, shape, config)),
+-      setPlacement: (placement: Placement) => edit((d) => ops.setPlacement(d, placement, config)),
+       /** null resets to the pricing config default. */
+       setWastePercent: (percent: number | null) => edit((d) => ops.setWastePercent(d, percent, config), 'waste'),
+-      setDimension: (key: DimensionKey, value: number) => edit((d) => ops.withDimension(d, key, value), `dim:${key}`),
++      setDimension: (piece: PieceId, key: DimensionKey, value: number) => edit((d) => ops.withDimension(d, piece, key, value), `dim:${piece}:${key}`),
++      /** Returns false when no free spot was found for the island. */
++      addIsland: (): boolean => {
++        const next = ops.addIsland(latest.current, config);
++        if (!next) return false;
++        edit(() => next);
++        return true;
++      },
++      removeIsland: () => edit((d) => ops.removeIsland(d)),
++      setIslandPosition: (x: number, y: number) => edit((d) => ops.setIslandPosition(d, x, y), 'island-move'),
+       setMirrored: (mirrored: boolean) => edit((d) => ops.setMirrored(d, mirrored)),
+       setMaterial: (materialId: string) => edit((d) => ({ ...d, materialId })),
+-      patchEdge: (edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => edit((d) => ops.patchEdge(d, edgeId, patch)),
+-      setProfileOnExposedEdges: (profileId: string) => edit((d) => ops.setProfileOnExposedEdges(d, profileId)),
++      patchEdge: (piece: PieceId, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => edit((d) => ops.patchEdge(d, piece, edgeId, patch)),
++      setProfileOnExposedEdges: (piece: PieceId, profileId: string) => edit((d) => ops.setProfileOnExposedEdges(d, piece, profileId)),
+       /** Returns false when there is no room for the cutout. */
+-      addCutout: (typeId: string): boolean => {
+-        const next = ops.addCutout(latest.current, typeId, config);
++      addCutout: (typeId: string, piece: PieceId = 'main'): boolean => {
++        const next = ops.addCutout(latest.current, typeId, config, piece);
++        if (!next) return false;
++        edit(() => next);
++        return true;
++      },
++      /** Returns false when the other piece has no room for it. */
++      moveCutoutToPiece: (id: string, piece: PieceId): boolean => {
++        const next = ops.moveCutoutToPiece(latest.current, id, piece);
+         if (!next) return false;
+         edit(() => next);
+         return true;
+
+--- a/frontend/src/workspace.css	2026-11-30 10:02:53.000000000 +0000
++++ b/frontend/src/workspace.css	2026-12-01 10:44:04.254425345 +0000
+@@ -238,3 +238,12 @@
+ }
+ .waste { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: end; margin-top: 4px; }
+ .waste .btn { white-space: nowrap; }
++
++/* ---------- Island piece ---------- */
++.piece-island { cursor: grab; touch-action: none; }
++.piece-island:active { cursor: grabbing; }
++.piece-island:focus-visible { outline: none; stroke: var(--accent); stroke-width: 2.5; }
++.island-chip { fill: var(--ink-2); }
++.btn-add.wide { width: 100%; justify-content: center; }
++.hint.warn { color: var(--warn); }
++.link-btn svg { vertical-align: -2px; }

@@ -40,8 +40,11 @@ export function JobPage() {
 
 function resolveInitial(jobMaterial: string, materials: Material[], config: PricingConfig, quote: Quote | null): { design: QuoteDesign; quote: Quote | null } {
   if (quote) {
-    const { layout, materialId, edges, cutouts, enabledChargeIds, notes } = quote;
-    return { design: { layout, materialId, edges, cutouts, enabledChargeIds, notes: notes ?? '' }, quote };
+    const { layout, materialId, edges, cutouts, enabledChargeIds, notes, placement, wastePercentOverride } = quote;
+    // Quotes saved before placement/waste existed fall back to the defaults.
+    const design: QuoteDesign = { layout, materialId, edges, cutouts, enabledChargeIds, notes: notes ?? '', placement: placement ?? 'against-walls' };
+    if (wastePercentOverride !== undefined) design.wastePercentOverride = wastePercentOverride;
+    return { design, quote };
   }
   // New quote: start from the material chosen when the job was created.
   const match = materials.find((m) => m.name.toLowerCase() === jobMaterial.toLowerCase()) ?? materials[0];

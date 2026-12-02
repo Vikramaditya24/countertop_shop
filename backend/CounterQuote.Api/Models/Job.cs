@@ -9,6 +9,8 @@ public class Job
     [Required]
     public string CustomerName { get; set; } = "";
 
+    // The API no longer rejects empty strings implicitly (see Program.cs); a job may have no material yet, but not a null one.
+    [Required(AllowEmptyStrings = true)]
     public string Material { get; set; } = "";
 
     public DateTime CreatedDate { get; set; }

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using CounterQuote.Api.Data;
 using CounterQuote.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -9,7 +10,19 @@ Directory.CreateDirectory(dataFolder);
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite($"Data Source={Path.Combine(dataFolder, "app.db")}"));
 
-builder.Services.AddControllers();
+builder.Services
+    .AddControllers(options =>
+    {
+        // Designs legitimately contain empty strings (e.g. blank notes). Required-ness is checked
+        // explicitly by DesignValidator instead of by implicit non-nullable annotations.
+        options.SuppressImplicitRequiredAttributeForNonNullableReferenceTypes = true;
+    })
+    .AddJsonOptions(options =>
+    {
+        // Omit nulls so optional fields (wastePercentOverride, imageUrl, ...) are absent, like the TypeScript types.
+        options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+    });
+builder.Services.AddProblemDetails();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
@@ -19,6 +32,7 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.Migrate();
+    SeedData.EnsureSeeded(db);
 
     if (!db.Jobs.Any())
     {
@@ -29,6 +43,8 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
+// Unhandled exceptions become a JSON problem response instead of an HTML error page.
+app.UseExceptionHandler();
 app.UseSwagger();
 app.UseSwaggerUI();
 app.MapControllers();

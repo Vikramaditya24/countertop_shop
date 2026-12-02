@@ -42,4 +42,17 @@ public class JobsController(AppDbContext db) : ControllerBase
         await db.SaveChangesAsync();
         return job;
     }
+
+    /// <summary>Deletes a job together with its quotes.</summary>
+    [HttpDelete("{id:int}")]
+    public async Task<ActionResult> Delete(int id)
+    {
+        Job? job = await db.Jobs.FindAsync(id);
+        if (job is null)
+            return NotFound();
+
+        db.Jobs.Remove(job);
+        await db.SaveChangesAsync();
+        return NoContent();
+    }
 }
