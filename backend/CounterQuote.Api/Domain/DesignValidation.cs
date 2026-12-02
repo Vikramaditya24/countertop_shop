@@ -13,6 +13,8 @@ public class DesignCheck
     public Dictionary<string, List<string>> Errors { get; } = new();
     public List<LayoutIssue> LayoutIssues { get; } = [];
     public List<CutoutProblemItem> CutoutProblems { get; } = [];
+    /// <summary>"overlap" when the island covers part of the counter. A warning, like <see cref="CutoutProblems"/>.</summary>
+    public string? IslandProblem { get; set; }
 
     /// <summary>True when the layout is a well-formed, in-range shape that can be priced.</summary>
     public bool LayoutValid { get; set; }
@@ -36,6 +38,8 @@ public static class DesignValidator
     public const int MaxCutouts = 200;
     public const int MaxCharges = 100;
     public const int MaxNotesLength = 5000;
+    /// <summary>The island's position must stay within this many inches of the counter's back-left corner.</summary>
+    public const double MaxIslandOffset = 600;
 
     public static DesignCheck Check(QuoteDesign design, PricingConfig config, IReadOnlyList<Material> materials)
     {
@@ -54,8 +58,37 @@ public static class DesignValidator
             check.LayoutIssues.Add(issue);
             check.Add($"layout.{issue.Fields[0]}", issue.Message);
         }
-        check.LayoutValid = check.LayoutIssues.Count == 0;
+        bool mainLayoutValid = check.LayoutIssues.Count == 0;
         bool shapeKnown = Shapes.All.Contains(design.Layout.Shape);
+
+        // ----- island (optional separate piece) -----
+        bool islandUsable = true;
+        if (design.Island is { } island)
+        {
+            islandUsable = false;
+            if (island.Layout is null) check.Add("island.layout", "Island layout is required.");
+            else if (island.Layout.Shape != Shapes.Rectangle) check.Add("island.layout.shape", "The island must be a rectangle.");
+            else
+            {
+                List<LayoutIssue> islandIssues = GeometryValidation.ValidateLayout(island.Layout);
+                foreach (LayoutIssue issue in islandIssues)
+                {
+                    check.LayoutIssues.Add(new LayoutIssue(issue.Fields.Select(f => $"island.{f}").ToArray(), issue.Message));
+                    check.Add($"island.layout.{issue.Fields[0]}", issue.Message);
+                }
+                islandUsable = islandIssues.Count == 0;
+            }
+            if (!double.IsFinite(island.X) || !double.IsFinite(island.Y))
+            {
+                check.Add("island.position", "Island position must be numbers.");
+                islandUsable = false;
+            }
+            else if (island.Y < 0 || Math.Abs(island.X) > MaxIslandOffset || island.Y > MaxIslandOffset)
+                check.Add("island.position", $"Island position must be within {MaxIslandOffset} in of the counter, and not behind its back wall.");
+            if (island.Layout is not null)
+                CheckEdges(check, "island.edges", island.Edges, Shapes.Rectangle, true, config);
+        }
+        check.LayoutValid = mainLayoutValid && islandUsable;
 
         // ----- scalars -----
         if (!Placements.All.Contains(design.Placement))
@@ -68,29 +101,7 @@ public static class DesignValidator
             check.Add("materialId", $"Unknown material \"{design.MaterialId}\".");
 
         // ----- edges -----
-        if (design.Edges.Count > MaxEdges)
-            check.Add("edges", $"At most {MaxEdges} edges are allowed.");
-        else
-        {
-            HashSet<string>? knownEdgeIds = shapeKnown
-                ? Geometry.GetEdgeDefinitions(design.Layout.Shape).Select(d => d.Id).ToHashSet()
-                : null;
-            var seenEdges = new HashSet<string>();
-            for (int i = 0; i < design.Edges.Count; i++)
-            {
-                EdgeConfig? edge = design.Edges[i];
-                string key = $"edges[{i}]";
-                if (edge is null) { check.Add(key, "Edge is required."); continue; }
-                if (knownEdgeIds is not null && !knownEdgeIds.Contains(edge.EdgeId ?? ""))
-                    check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" does not exist on a {design.Layout.Shape} layout.");
-                else if (!seenEdges.Add(edge.EdgeId ?? ""))
-                    check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" is listed more than once.");
-                if (!EdgeConditions.All.Contains(edge.Condition))
-                    check.Add($"{key}.condition", $"Edge condition must be one of: {string.Join(", ", EdgeConditions.All)}.");
-                if (!config.EdgeProfiles.Any(p => p.Id == edge.ProfileId))
-                    check.Add($"{key}.profileId", $"Unknown edge profile \"{edge.ProfileId}\".");
-            }
-        }
+        CheckEdges(check, "edges", design.Edges, design.Layout.Shape, shapeKnown, config);
 
         // ----- cutouts -----
         bool cutoutsUsable = design.Cutouts.Count <= MaxCutouts;
@@ -105,6 +116,10 @@ public static class DesignValidator
                 if (cutout is null) { check.Add(key, "Cutout is required."); cutoutsUsable = false; continue; }
                 if (string.IsNullOrWhiteSpace(cutout.Id)) check.Add($"{key}.id", "Cutout id is required.");
                 else if (!seenCutouts.Add(cutout.Id)) check.Add($"{key}.id", $"Cutout id \"{cutout.Id}\" is used more than once.");
+                if (cutout.Piece is not null && !PieceIds.All.Contains(cutout.Piece))
+                    check.Add($"{key}.piece", $"Piece must be one of: {string.Join(", ", PieceIds.All)}.");
+                else if (cutout.Piece == PieceIds.Island && design.Island is null)
+                    check.Add($"{key}.piece", "The cutout is on the island, but the quote has no island.");
                 if (!config.CutoutTypes.Any(t => t.Id == cutout.TypeId))
                     check.Add($"{key}.typeId", $"Unknown cutout type \"{cutout.TypeId}\".");
                 if (!double.IsFinite(cutout.X) || !double.IsFinite(cutout.Y))
@@ -122,18 +137,53 @@ public static class DesignValidator
                 if (!config.OptionalCharges.Any(c => c.Id == chargeId))
                     check.Add("enabledChargeIds", $"Unknown optional charge \"{chargeId}\".");
 
-        // ----- cutout placement (warnings) -----
-        // Only meaningful on a valid layout and well-formed cutouts, and never blocks saving.
+        // ----- placement (warnings) -----
+        // Only meaningful on valid layouts and well-formed cutouts, and never blocks saving.
+        // Each cutout is checked against the piece it sits on, in that piece's own coordinates.
         if (check.LayoutValid && cutoutsUsable
             && design.Cutouts.All(c => double.IsFinite(c.X) && double.IsFinite(c.Y) && double.IsFinite(c.Width) && double.IsFinite(c.Depth)))
         {
-            foreach (Cutout cutout in design.Cutouts)
+            foreach (Piece piece in Pieces.GetPieces(design))
             {
-                string? problem = GeometryValidation.GetCutoutProblem(cutout, design.Layout, design.Cutouts);
-                if (problem is not null) check.CutoutProblems.Add(new CutoutProblemItem(cutout.Id, problem));
+                List<Cutout> here = Pieces.CutoutsOnPiece(design.Cutouts, piece.Id);
+                foreach (Cutout cutout in here)
+                {
+                    string? problem = GeometryValidation.GetCutoutProblem(cutout, piece.Layout, here);
+                    if (problem is not null) check.CutoutProblems.Add(new CutoutProblemItem(cutout.Id, problem));
+                }
             }
         }
+        if (check.LayoutValid && design.Island is not null && Pieces.IslandOverlapsCounter(design))
+            check.IslandProblem = IslandProblems.Overlap;
         return check;
+    }
+
+    /// <summary>Checks one piece's edge list: known ids for its shape, no duplicates, valid condition and profile.</summary>
+    private static void CheckEdges(DesignCheck check, string path, List<EdgeConfig> edges, string shape, bool shapeKnown, PricingConfig config)
+    {
+        if (edges.Count > MaxEdges)
+        {
+            check.Add(path, $"At most {MaxEdges} edges are allowed.");
+            return;
+        }
+        HashSet<string>? knownEdgeIds = shapeKnown
+            ? Geometry.GetEdgeDefinitions(shape).Select(d => d.Id).ToHashSet()
+            : null;
+        var seenEdges = new HashSet<string>();
+        for (int i = 0; i < edges.Count; i++)
+        {
+            EdgeConfig? edge = edges[i];
+            string key = $"{path}[{i}]";
+            if (edge is null) { check.Add(key, "Edge is required."); continue; }
+            if (knownEdgeIds is not null && !knownEdgeIds.Contains(edge.EdgeId ?? ""))
+                check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" does not exist on a {shape} layout.");
+            else if (!seenEdges.Add(edge.EdgeId ?? ""))
+                check.Add($"{key}.edgeId", $"Edge \"{edge.EdgeId}\" is listed more than once.");
+            if (!EdgeConditions.All.Contains(edge.Condition))
+                check.Add($"{key}.condition", $"Edge condition must be one of: {string.Join(", ", EdgeConditions.All)}.");
+            if (!config.EdgeProfiles.Any(p => p.Id == edge.ProfileId))
+                check.Add($"{key}.profileId", $"Unknown edge profile \"{edge.ProfileId}\".");
+        }
     }
 
     /// <summary>
@@ -155,6 +205,16 @@ public static class DesignValidator
         {
             cutout.Id ??= "";
             cutout.TypeId ??= "";
+        }
+        if (design.Island is { } island)
+        {
+            island.Edges = (island.Edges ?? new List<EdgeConfig>()).Where(e => e is not null).ToList();
+            foreach (EdgeConfig edge in island.Edges)
+            {
+                edge.EdgeId ??= "";
+                edge.Condition ??= "";
+                edge.ProfileId ??= "";
+            }
         }
         design.Notes ??= "";
         design.MaterialId ??= "";

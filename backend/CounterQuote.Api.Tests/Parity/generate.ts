@@ -11,10 +11,11 @@
 import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Cutout, EdgeConfig, Layout, Placement, QuoteDesign } from '../../../frontend/src/domain/types';
+import type { Cutout, EdgeConfig, IslandPiece, Layout, QuoteDesign, RectangleLayout } from '../../../frontend/src/domain/types';
 import { calculateEstimate } from '../../../frontend/src/pricing/calculateEstimate';
 import { getEdgeDefinitions } from '../../../frontend/src/geometry/layout';
 import { getCutoutProblem, validateLayout } from '../../../frontend/src/geometry/validation';
+import { islandClearance, islandOverlapsCounter } from '../../../frontend/src/geometry/pieces';
 import { EXAMPLE_MATERIALS, EXAMPLE_PRICING } from '../../../frontend/src/services/mock/catalogData';
 
 // Deterministic PRNG (mulberry32) so regenerating gives identical fixtures.
@@ -50,34 +51,44 @@ function randomLayout(): Layout {
   return { shape, width, depth, backDepth: between(12, depth - 12, 0.5), leftLegWidth: left, rightLegWidth: right };
 }
 
-function randomEdges(layout: Layout, placement: Placement): EdgeConfig[] {
+function randomEdges(layout: Layout): EdgeConfig[] {
   const defs = getEdgeDefinitions(layout.shape);
   // Sometimes leave edges out entirely, so the engine's defaults are exercised too.
   const subset = rand() < 0.25 ? defs.filter(() => rand() < 0.5) : defs;
   return subset.map((d) => ({
     edgeId: d.id,
-    condition: placement === 'island' ? 'exposed' : rand() < 0.5 ? (d.wallByDefault ? 'wall' : 'exposed') : pick(['wall', 'exposed'] as const),
+    condition: rand() < 0.5 ? (d.wallByDefault ? 'wall' : 'exposed') : pick(['wall', 'exposed'] as const),
     profileId: pick(config.edgeProfiles.map((p) => p.id)),
   }));
 }
 
-function randomCutouts(): Cutout[] {
+function randomIsland(): IslandPiece {
+  const layout: RectangleLayout = { shape: 'rectangle', width: between(12, 120), depth: between(6, 60) };
+  return { layout, x: between(-50, 250, 0.5), y: between(0, 200, 0.5), edges: randomEdges(layout) };
+}
+
+function randomCutouts(hasIsland: boolean): Cutout[] {
   const n = Math.floor(rand() * 5);
-  return Array.from({ length: n }, (_, i) => ({
-    id: `c${i}`,
-    typeId: pick(config.cutoutTypes.map((t) => t.id)),
-    x: between(0, 100), y: between(0, 30), width: between(1, 35), depth: between(1, 25),
-  }));
+  return Array.from({ length: n }, (_, i) => {
+    // Pieces: island cutouts only when there is an island; the main counter's piece may be omitted (older quotes).
+    const piece = hasIsland && rand() < 0.4 ? 'island' : rand() < 0.5 ? 'main' : undefined;
+    return {
+      id: `c${i}`, ...(piece ? { piece } : {}),
+      typeId: pick(config.cutoutTypes.map((t) => t.id)),
+      x: between(0, 100), y: between(0, 30), width: between(1, 35), depth: between(1, 25),
+    };
+  });
 }
 
 function randomDesign(): QuoteDesign {
   const layout = randomLayout();
-  const placement: Placement = rand() < 0.3 ? 'island' : 'against-walls';
+  const island = rand() < 0.4 ? randomIsland() : undefined;
   const design: QuoteDesign = {
-    layout, placement,
+    layout,
+    ...(island ? { island } : {}),
     materialId: pick(materials.map((m) => m.id)),
-    edges: randomEdges(layout, placement),
-    cutouts: randomCutouts(),
+    edges: randomEdges(layout),
+    cutouts: randomCutouts(!!island),
     enabledChargeIds: config.optionalCharges.filter(() => rand() < 0.5).map((c) => c.id),
     notes: '',
   };
@@ -88,7 +99,7 @@ function randomDesign(): QuoteDesign {
 
 const rect = (width: number, depth: number): Layout => ({ shape: 'rectangle', width, depth });
 const base = (layout: Layout, extra: Partial<QuoteDesign> = {}): QuoteDesign => ({
-  layout, placement: 'against-walls', materialId: 'quartz',
+  layout, materialId: 'quartz',
   edges: getEdgeDefinitions(layout.shape).map((d) => ({ edgeId: d.id, condition: d.wallByDefault ? 'wall' : 'exposed', profileId: 'eased' })),
   cutouts: [], enabledChargeIds: [], notes: '', ...extra,
 });
@@ -99,8 +110,8 @@ const named: Record<string, QuoteDesign> = {
     cutouts: [{ id: 's', typeId: 'sink-undermount', x: 48, y: 12.75, width: 30, depth: 18 }],
     enabledChargeIds: ['installation', 'template'],
   }),
-  'island with extras': base(rect(84, 40), {
-    placement: 'island', materialId: 'marble-grey', wastePercentOverride: 10,
+  'all edges finished with extras': base(rect(84, 40), {
+    materialId: 'marble-grey', wastePercentOverride: 10,
     edges: getEdgeDefinitions('rectangle').map((d) => ({ edgeId: d.id, condition: 'exposed', profileId: d.id === 'front' ? 'ogee' : 'bullnose' })),
     cutouts: [
       { id: 'a', typeId: 'cooktop', x: 42, y: 20, width: 30, depth: 21 },
@@ -120,6 +131,41 @@ const named: Record<string, QuoteDesign> = {
     edges: [{ edgeId: 'front', condition: 'exposed', profileId: 'mystery' }],
     cutouts: [{ id: 'x', typeId: 'weird', x: 30, y: 12, width: 10, depth: 10 }],
     enabledChargeIds: ['not-a-charge'],
+  }),
+  // ----- separate island piece -----
+  'U with island holding the cooktop and sink': base({ shape: 'u-shape', width: 200, depth: 140, backDepth: 25.5, leftLegWidth: 25.5, rightLegWidth: 25.5 }, {
+    materialId: 'quartz-greige', enabledChargeIds: ['installation', 'template'],
+    island: {
+      layout: rect(96, 36), x: 52, y: 60,
+      edges: [
+        { edgeId: 'back', condition: 'exposed', profileId: 'bullnose' },
+        { edgeId: 'right', condition: 'exposed', profileId: 'eased' },
+        { edgeId: 'front', condition: 'exposed', profileId: 'ogee' },
+        { edgeId: 'left', condition: 'exposed', profileId: 'eased' },
+      ],
+    },
+    cutouts: [
+      { id: 'c1', piece: 'island', typeId: 'cooktop', x: 30, y: 18, width: 30, depth: 21 },
+      { id: 'c2', piece: 'island', typeId: 'sink-undermount', x: 70, y: 18, width: 30, depth: 18 },
+      { id: 'c3', piece: 'main', typeId: 'faucet-hole', x: 100, y: 5, width: 1.5, depth: 1.5 },
+    ],
+  }),
+  'L with island, island wall edge': base({ shape: 'l-shape', width: 120, depth: 96, runDepth: 25.5, legWidth: 25.5, mirrored: true }, {
+    materialId: 'granite-tan', enabledChargeIds: ['installation'],
+    island: {
+      layout: rect(60, 36), x: 20, y: 50,
+      edges: [
+        { edgeId: 'back', condition: 'wall', profileId: 'ogee' },
+        { edgeId: 'right', condition: 'exposed', profileId: 'bevel' },
+        { edgeId: 'front', condition: 'exposed', profileId: 'bevel' },
+        { edgeId: 'left', condition: 'exposed', profileId: 'eased' },
+      ],
+    },
+  }),
+  'island edges omitted default to finished': base(rect(96, 25.5), { island: { layout: rect(72, 36), x: 10, y: 80, edges: [] } }),
+  'island cutout without piece goes to the counter': base(rect(96, 25.5), {
+    island: { layout: rect(72, 36), x: 10, y: 80, edges: [] },
+    cutouts: [{ id: 'm', typeId: 'sink-dropin', x: 48, y: 12, width: 25, depth: 22 }],
   }),
   'zero waste': base(rect(100, 30), { wastePercentOverride: 0 }),
   'negative waste is invalid': base(rect(100, 30), { wastePercentOverride: -5 }),
@@ -178,9 +224,26 @@ const cutoutCases = cutoutLayouts.map((layout) => {
   return { layout, cutouts, problems };
 });
 
-const out = { materials, config, estimateCases, layoutValidation, cutoutCases };
+// Island vs counter: overlap and clearance on several counter shapes (incl. touching and mirrored cases).
+const counterLayouts: Layout[] = [...cutoutLayouts, { shape: 'u-shape', width: 200, depth: 140, backDepth: 30, leftLegWidth: 30, rightLegWidth: 40 }];
+const islandCases = counterLayouts.flatMap((layout) => {
+  const cases = [];
+  for (let i = 0; i < 60; i++) {
+    const island = { layout: { shape: 'rectangle' as const, width: between(12, 90, 0.5), depth: between(6, 50, 0.5) }, x: between(-10, layout.width + 60, 0.5), y: between(0, layout.depth + 120, 0.5), edges: [] };
+    cases.push({ layout, island });
+  }
+  // touching, overlapping by a hair, and just clear
+  const r = layout.shape === 'rectangle' ? layout : null;
+  if (r) {
+    for (const y of [r.depth, r.depth - 0.5, r.depth + 0.5, r.depth + 36]) cases.push({ layout, island: { layout: { shape: 'rectangle' as const, width: 40, depth: 30 }, x: 10, y, edges: [] } });
+  }
+  return cases.map((c) => ({ ...c, overlap: islandOverlapsCounter({ layout: c.layout, edges: [], island: c.island }), clearance: islandClearance({ layout: c.layout, edges: [], island: c.island }) }));
+});
+
+const out = { materials, config, estimateCases, layoutValidation, cutoutCases, islandCases };
 const file = join(dirname(fileURLToPath(import.meta.url)), 'parity.json');
 writeFileSync(file, JSON.stringify(out));
+console.log(`island cases: ${islandCases.length}, overlapping: ${islandCases.filter((c) => c.overlap).length}, with island estimates: ${estimateCases.filter((c) => c.design.island).length}`);
 console.log(`wrote ${file}: ${estimateCases.length} estimates, ${layoutValidation.length} layouts, ${cutoutCases.length} cutout sets`);
 const problemCount = cutoutCases.flatMap((c) => c.problems).filter((p) => p.problem).length;
 console.log(`cutout problems recorded: ${problemCount}`);

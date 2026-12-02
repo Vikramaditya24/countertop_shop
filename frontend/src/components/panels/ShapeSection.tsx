@@ -1,4 +1,4 @@
-import type { DimensionKey, Layout, Placement, ShapeType } from '../../domain/types';
+import type { DimensionKey, Layout, PieceId, ShapeType } from '../../domain/types';
 import { DIMENSION_FIELDS, SHAPE_LABELS, getDimension, setDimension } from '../../geometry/layout';
 import { validateLayout } from '../../geometry/validation';
 import { NumberField } from '../ui/NumberField';
@@ -7,8 +7,8 @@ import { ShapeGlyph } from '../ui/ShapeGlyph';
 
 interface Props {
   layout: Layout;
-  placement: Placement;
-  onPlacement: (placement: Placement) => void;
+  /** Extra rule from outside the shape itself (e.g. would overlap the island). Null when fine. */
+  conflict?: (key: DimensionKey, value: number) => string | null;
   onShape: (shape: ShapeType) => void;
   onDimension: (key: DimensionKey, value: number) => void;
   onMirrored: (mirrored: boolean) => void;
@@ -16,14 +16,14 @@ interface Props {
 
 const SHAPES: ShapeType[] = ['rectangle', 'l-shape', 'u-shape'];
 
-export function dimensionInputId(key: DimensionKey) {
-  return `dim-${key}`;
+export function dimensionInputId(key: DimensionKey, piece: PieceId = 'main') {
+  return piece === 'main' ? `dim-${key}` : `dim-${piece}-${key}`;
 }
 
-export function ShapeSection({ layout, placement, onPlacement, onShape, onDimension, onMirrored }: Props) {
+export function ShapeSection({ layout, conflict, onShape, onDimension, onMirrored }: Props) {
   const validate = (key: DimensionKey) => (value: number) => {
     const issues = validateLayout(setDimension(layout, key, value));
-    return (issues.find((i) => i.fields.includes(key)) ?? issues[0])?.message ?? null;
+    return (issues.find((i) => i.fields.includes(key)) ?? issues[0])?.message ?? conflict?.(key, value) ?? null;
   };
   return (
     <Section title="Shape and dimensions" id="shape">
@@ -42,12 +42,6 @@ export function ShapeSection({ layout, placement, onPlacement, onShape, onDimens
           </button>
         ))}
       </div>
-
-      <div className="segmented small" role="radiogroup" aria-label="Placement">
-        <button type="button" role="radio" aria-checked={placement === 'against-walls'} className={placement === 'against-walls' ? 'active' : ''} onClick={() => onPlacement('against-walls')}>Against walls</button>
-        <button type="button" role="radio" aria-checked={placement === 'island'} className={placement === 'island' ? 'active' : ''} onClick={() => onPlacement('island')}>Island</button>
-      </div>
-      {placement === 'island' && <p className="hint">Freestanding: every edge starts as finished. You can still mark any edge as Wall.</p>}
 
       <div className="field-grid">
         {DIMENSION_FIELDS[layout.shape].map((field) => (

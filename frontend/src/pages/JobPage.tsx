@@ -40,9 +40,10 @@ export function JobPage() {
 
 function resolveInitial(jobMaterial: string, materials: Material[], config: PricingConfig, quote: Quote | null): { design: QuoteDesign; quote: Quote | null } {
   if (quote) {
-    const { layout, materialId, edges, cutouts, enabledChargeIds, notes, placement, wastePercentOverride } = quote;
-    // Quotes saved before placement/waste existed fall back to the defaults.
-    const design: QuoteDesign = { layout, materialId, edges, cutouts, enabledChargeIds, notes: notes ?? '', placement: placement ?? 'against-walls' };
+    const { layout, island, materialId, edges, cutouts, enabledChargeIds, notes, wastePercentOverride } = quote;
+    // Fields added later (island, waste override) are optional so older saved quotes still load.
+    const design: QuoteDesign = { layout, materialId, edges, cutouts, enabledChargeIds, notes: notes ?? '' };
+    if (island) design.island = island;
     if (wastePercentOverride !== undefined) design.wastePercentOverride = wastePercentOverride;
     return { design, quote };
   }

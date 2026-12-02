@@ -71,6 +71,7 @@ public static class Mapping
         CreatedAt = r.CreatedAt,
         UpdatedAt = r.UpdatedAt,
         Layout = StoredJson.Read<Layout>(r.LayoutJson),
+        Island = r.IslandJson is null ? null : StoredJson.Read<IslandPiece>(r.IslandJson),
         Placement = r.Placement,
         WastePercentOverride = r.WastePercentOverride,
         MaterialId = r.MaterialId,
@@ -87,6 +88,7 @@ public static class Mapping
     {
         r.Shape = design.Layout.Shape;
         r.Placement = design.Placement;
+        r.IslandJson = design.Island is null ? null : StoredJson.Write(design.Island);
         r.WastePercentOverride = design.WastePercentOverride;
         r.MaterialId = design.MaterialId;
         r.Notes = design.Notes;

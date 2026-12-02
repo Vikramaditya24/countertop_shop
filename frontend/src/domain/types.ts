@@ -74,9 +74,14 @@ export interface EdgeConfig {
   profileId: string;
 }
 
-/** A rectangular (or round) hole, positioned by its center in layout coordinates. */
+/** Which countertop piece something belongs to: the main counter or the separate island. */
+export type PieceId = 'main' | 'island';
+
+/** A rectangular (or round) hole, positioned by its center in its piece's own coordinates. */
 export interface Cutout {
   id: string;
+  /** Piece the cutout sits on. Absent (older quotes) means the main counter. */
+  piece?: PieceId;
   typeId: string;
   x: number;
   y: number;
@@ -85,12 +90,23 @@ export interface Cutout {
 }
 
 /** Everything the salesperson chooses. This is the input to the pricing engine. */
-/** "island" is freestanding: all perimeter edges start finished instead of against a wall. */
-export type Placement = 'against-walls' | 'island';
+/**
+ * A separate, freestanding countertop (e.g. a kitchen island) next to the main counter.
+ * It reuses the rectangle geometry; `x`/`y` place its back-left corner in the main
+ * counter's coordinate system (origin = main counter's back-left corner, y grows
+ * away from the back wall). It has its own edge configuration and can hold cutouts.
+ */
+export interface IslandPiece {
+  layout: RectangleLayout;
+  x: number;
+  y: number;
+  edges: EdgeConfig[];
+}
 
 export interface QuoteDesign {
   layout: Layout;
-  placement: Placement;
+  /** Optional separate island counter. Absent means the quote has only the main counter. */
+  island?: IslandPiece;
   /** Per-quote override of the config's waste %. Absent means "use the default". */
   wastePercentOverride?: number;
   materialId: string;
@@ -191,6 +207,8 @@ export interface Estimate {
   areaSqFt: number;
   /** Waste % actually applied (the quote's override or the config default). */
   wastePercent: number;
+  /** Area of each countertop piece (the totals above cover all pieces together). */
+  pieces: { id: PieceId; label: string; areaSqFt: number }[];
   exposedEdgeLinearFeet: number;
   items: LineItem[];
   subtotal: number;

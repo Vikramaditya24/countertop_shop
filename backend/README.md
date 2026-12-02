@@ -42,13 +42,17 @@ Identical to the frontend (see `frontend/README.md`): material, waste (quote ove
 npx tsx backend/CounterQuote.Api.Tests/Parity/generate.ts   # from the repo root
 ```
 
+## Island (second countertop piece)
+
+A quote can have an optional `island`: `{ layout (a rectangle), x, y, edges }`, where `x`/`y` place its back-left corner relative to the main counter's back-left corner. Each cutout has an optional `piece` (`"main"`, `"island"`, or absent = main) and its coordinates are relative to that piece. The engine (`Domain/PricingEngine.cs`, `Domain/Pieces.cs`) adds the pieces' areas for material, waste, fabrication and per-sq-ft services, charges each piece's finished edges by profile (island edges default to finished when omitted), and returns per-piece areas in `estimate.pieces`. An island that overlaps the counter is a warning (`islandProblem: "overlap"` from `POST /api/estimates`), not a save error, like misplaced cutouts. The old `placement` field is legacy and ignored by pricing.
+
 ## Validation on save
 
-Rejected (400): invalid or incomplete layout; unknown placement; negative waste override; unknown material, edge profile, cutout type or optional charge; edge ids not on the shape, duplicated, or with a bad condition; duplicate cutout ids or non-positive sizes; oversized lists/notes.
+Rejected (400): invalid or incomplete layout; an invalid island (must be a valid rectangle, positioned within 600 in of the counter and not behind its back wall; its edges are checked like the counter's); a cutout whose `piece` is unknown or is `island` on a quote with no island; unknown placement (legacy field); negative waste override; unknown material, edge profile, cutout type or optional charge; edge ids not on the shape, duplicated, or with a bad condition; duplicate cutout ids or non-positive sizes; oversized lists/notes.
 Not rejected: cutouts that fall outside the outline or sit too close together. The editor shows those as warnings and still saves, so the server does too; they are returned by `POST /api/estimates` as `cutoutProblems`.
 
 ## Database
 
-Migrations: `Initial` (Jobs) then `AddQuotesAndCatalog` (Materials, PricingConfigs, Quotes with a cascading FK to Jobs). Layout, edges, cutouts, enabled charges and the estimate are stored as JSON text on the quote row because they are only read and written as a whole; job, material, shape, placement, notes, pricing version and total are real columns. The catalog is seeded once from the frontend's example data (`Data/SeedData.cs`, checked against the frontend by a test) and is edited through the API afterwards.
+Migrations: `Initial` (Jobs), `AddQuotesAndCatalog` (Materials, PricingConfigs, Quotes with a cascading FK to Jobs), then `AddQuoteIsland` (nullable `IslandJson` on Quotes). Layout, island, edges, cutouts, enabled charges and the estimate are stored as JSON text on the quote row because they are only read and written as a whole; job, material, shape, placement (legacy), notes, pricing version and total are real columns. The catalog is seeded once from the frontend's example data (`Data/SeedData.cs`, checked against the frontend by a test) and is edited through the API afterwards.
 
 New migration: `dotnet ef migrations add <Name>` from `CounterQuote.Api` (tool manifest is in `.config`).

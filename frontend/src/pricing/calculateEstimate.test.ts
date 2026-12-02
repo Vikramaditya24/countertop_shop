@@ -121,6 +121,59 @@ describe('calculateEstimate', () => {
     expect(bad.issues.join(' ')).toMatch(/waste/i);
   });
 
+  describe('with an island', () => {
+    const island = { layout: { shape: 'rectangle' as const, width: 60, depth: 36 }, x: 0, y: 80, edges: [] as EdgeConfig[] };
+    const withIsland: PricingInput = { ...base, island };
+
+    it('adds the island area to material, waste and fabrication', () => {
+      const est = calculateEstimate(withIsland, ctx);
+      expect(est.pieces).toEqual([
+        { id: 'main', label: 'Counter', areaSqFt: 16 },
+        { id: 'island', label: 'Island', areaSqFt: 15 },
+      ]);
+      expect(est.areaSqFt).toBe(31);
+      expect(item(est, 'material')).toMatchObject({ quantity: 31, amount: 31 * 58 });
+      expect(item(est, 'material')?.detail).toMatch(/Counter 16 sq ft \+ Island 15 sq ft/);
+      expect(item(est, 'fabrication')).toMatchObject({ quantity: 31, amount: 31 * 28 });
+    });
+
+    it('finishes every island edge by default and counts them with the counter edges', () => {
+      const est = calculateEstimate(withIsland, ctx);
+      // counter: 12 lf exposed (back is a wall); island: 2*(60+36)=192 in = 16 lf, all finished
+      expect(est.exposedEdgeLinearFeet).toBe(28);
+      expect(item(est, 'edge:eased')?.detail).toMatch(/Island front/);
+    });
+
+    it('prices island edges by their own profile and skips island wall edges', () => {
+      const custom = {
+        ...withIsland,
+        island: {
+          ...island,
+          edges: [
+            { edgeId: 'back', condition: 'wall' as const, profileId: 'eased' },
+            { edgeId: 'front', condition: 'exposed' as const, profileId: 'ogee' },
+            { edgeId: 'left', condition: 'exposed' as const, profileId: 'eased' },
+            { edgeId: 'right', condition: 'exposed' as const, profileId: 'eased' },
+          ],
+        },
+      };
+      const est = calculateEstimate(custom, ctx);
+      expect(item(est, 'edge:ogee')).toMatchObject({ quantity: 5, rate: 24, amount: 120 }); // 60 in
+      expect(est.exposedEdgeLinearFeet).toBe(12 + (60 + 36 + 36) / 12);
+    });
+
+    it('prices cutouts on the island like any other', () => {
+      const est = calculateEstimate({ ...withIsland, cutouts: [{ id: 'a', piece: 'island', typeId: 'cooktop', x: 30, y: 18, width: 30, depth: 21 }] }, ctx);
+      expect(item(est, 'cutout:cooktop')).toMatchObject({ quantity: 1, amount: 120 });
+    });
+
+    it('is unchanged when there is no island', () => {
+      const est = calculateEstimate(base, ctx);
+      expect(est.pieces).toHaveLength(1);
+      expect(item(est, 'material')?.detail).not.toMatch(/Island/);
+    });
+  });
+
   it('responds to a changed rate in the config', () => {
     const config: PricingConfig = { ...EXAMPLE_PRICING, wastePercent: 0, taxRatePercent: 0, fabricationRatePerSqFt: 0 };
     const est = calculateEstimate(base, { config, materials: EXAMPLE_MATERIALS });

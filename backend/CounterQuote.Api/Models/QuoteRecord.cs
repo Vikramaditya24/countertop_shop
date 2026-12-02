@@ -22,6 +22,8 @@ public class QuoteRecord
     public string MaterialId { get; set; } = "";
     public string Notes { get; set; } = "";
     public string LayoutJson { get; set; } = "{}";
+    /// <summary>The optional island ({layout, x, y, edges}) as JSON text; null when the quote has no island.</summary>
+    public string? IslandJson { get; set; }
     public string EdgesJson { get; set; } = "[]";
     public string CutoutsJson { get; set; } = "[]";
     public string EnabledChargeIdsJson { get; set; } = "[]";

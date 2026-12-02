@@ -1,36 +1,47 @@
 import { Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import type { Cutout, Layout, PricingConfig } from '../../domain/types';
-import { getCutoutProblem, type CutoutProblem } from '../../geometry/validation';
+import type { Cutout, PieceId, PricingConfig } from '../../domain/types';
+import { cutoutsOnPiece, pieceOf, type Piece } from '../../geometry/pieces';
+import { CUTOUT_PROBLEM_TEXT as PROBLEM_TEXT, getCutoutProblem } from '../../geometry/validation';
 import { formatMoney } from '../../pricing/format';
 import type { Selection } from '../drawing/selection';
 import { NumberField } from '../ui/NumberField';
 import { Section } from '../ui/Section';
 
 interface Props {
-  layout: Layout;
+  /** Counter and (if present) island. */
+  pieces: Piece[];
   cutouts: Cutout[];
   config: PricingConfig;
   selection: Selection;
   onSelect: (s: Selection) => void;
-  onAdd: (typeId: string) => boolean;
+  onAdd: (typeId: string, piece: PieceId) => boolean;
+  /** Returns false when the other piece has no room. */
+  onMovePiece: (id: string, piece: PieceId) => boolean;
   onPatch: (id: string, patch: Partial<Omit<Cutout, 'id'>>) => void;
   onRemove: (id: string) => void;
 }
 
-export const PROBLEM_TEXT: Record<CutoutProblem, string> = {
-  outside: 'Must stay inside the countertop, at least 1 in from the edges.',
-  overlap: 'Overlaps another cutout.',
-};
-
-export function CutoutsSection({ layout, cutouts, config, selection, onSelect, onAdd, onPatch, onRemove }: Props) {
+export function CutoutsSection({ pieces, cutouts, config, selection, onSelect, onAdd, onMovePiece, onPatch, onRemove }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
+  const [target, setTarget] = useState<PieceId>('main');
+  const hasIsland = pieces.length > 1;
+  const addTo: PieceId = hasIsland ? target : 'main';
   const add = (typeId: string, name: string) => {
-    setNotice(onAdd(typeId) ? null : `No room to place a ${name.toLowerCase()}. Make the countertop larger or remove a cutout.`);
+    setNotice(onAdd(typeId, addTo) ? null : `No room to place a ${name.toLowerCase()} on the ${addTo === 'island' ? 'island' : 'counter'}. Make it larger or remove a cutout.`);
   };
 
   return (
     <Section title="Cutouts" id="cutouts" aside={<span className="muted">{cutouts.length} added</span>}>
+      {hasIsland && (
+        <div className="segmented small" role="radiogroup" aria-label="Add cutouts to">
+          {pieces.map((p) => (
+            <button key={p.id} type="button" role="radio" aria-checked={addTo === p.id} className={addTo === p.id ? 'active' : ''} onClick={() => setTarget(p.id)}>
+              Add to {p.label.toLowerCase()}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="add-grid" role="group" aria-label="Add a cutout">
         {config.cutoutTypes.map((type) => (
           <button key={type.id} type="button" className="btn-add" onClick={() => add(type.id, type.name.replace(/ cutout$/i, ''))} title={`${type.description}, ${formatMoney(type.ratePerUnit, config.currency)} each`}>
@@ -48,9 +59,11 @@ export function CutoutsSection({ layout, cutouts, config, selection, onSelect, o
           {cutouts.map((cutout) => {
             const type = config.cutoutTypes.find((t) => t.id === cutout.typeId);
             const selected = selection?.kind === 'cutout' && selection.id === cutout.id;
-            const problem = getCutoutProblem(cutout, layout, cutouts);
+            const piece = pieces.find((p) => p.id === pieceOf(cutout)) ?? pieces[0];
+            const here = cutoutsOnPiece(cutouts, piece.id);
+            const problem = getCutoutProblem(cutout, piece.layout, here);
             const check = (patch: Partial<Cutout>) => {
-              const p = getCutoutProblem({ ...cutout, ...patch }, layout, cutouts);
+              const p = getCutoutProblem({ ...cutout, ...patch }, piece.layout, here);
               return p ? PROBLEM_TEXT[p] : null;
             };
             const fixedSize = type?.appearance === 'hole';
@@ -65,6 +78,18 @@ export function CutoutsSection({ layout, cutouts, config, selection, onSelect, o
                     <Trash2 size={15} aria-hidden="true" />
                   </button>
                 </div>
+                {hasIsland && (
+                  <div className="field">
+                    <label htmlFor={`piece-${cutout.id}`}>On</label>
+                    <select
+                      id={`piece-${cutout.id}`}
+                      value={piece.id}
+                      onChange={(e) => setNotice(onMovePiece(cutout.id, e.target.value as PieceId) ? null : `No room on the ${e.target.value === 'island' ? 'island' : 'counter'} for that cutout.`)}
+                    >
+                      {pieces.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                    </select>
+                  </div>
+                )}
                 {problem && <p className="field-error">{PROBLEM_TEXT[problem]}</p>}
                 <div className="field-grid">
                   <NumberField label="From left (center)" value={cutout.x} validate={(v) => check({ x: v })} onCommit={(x) => onPatch(cutout.id, { x })} />
@@ -81,7 +106,7 @@ export function CutoutsSection({ layout, cutouts, config, selection, onSelect, o
           })}
         </ul>
       )}
-      <p className="hint">Drag a cutout in the drawing, or select it and use the arrow keys. Positions are measured from the back-left corner.</p>
+      <p className="hint">Drag a cutout in the drawing, or select it and use the arrow keys. Positions are measured from the back-left corner of the counter or island the cutout is on.</p>
     </Section>
   );
 }

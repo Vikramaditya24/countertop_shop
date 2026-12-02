@@ -7,20 +7,21 @@ import type {
   Cutout,
   DimensionKey,
   EdgeConfig,
-  Layout,
-  Placement,
+  PieceId,
   PricingConfig,
   QuoteDesign,
+  RectangleLayout,
   ShapeType,
 } from '../domain/types';
 import { convertLayout, defaultLayout, getEdgeDefinitions, setDimension } from '../geometry/layout';
+import { DEFAULT_ISLAND_SIZE, cutoutsOnPiece, findIslandPlacement, getPieces, islandOverlapsCounter, pieceOf } from '../geometry/pieces';
 import { findCutoutPlacement, isLayoutValid } from '../geometry/validation';
 
-/** Islands are freestanding, so every edge starts finished; otherwise wall edges follow the shape's defaults. */
-export function defaultEdges(shape: ShapeType, profileId: string, placement: Placement = 'against-walls'): EdgeConfig[] {
+/** Counter edges follow the shape's wall defaults; `allFinished` (islands) makes every edge finished. */
+export function defaultEdges(shape: ShapeType, profileId: string, allFinished = false): EdgeConfig[] {
   return getEdgeDefinitions(shape).map((def) => ({
     edgeId: def.id,
-    condition: placement === 'island' || !def.wallByDefault ? 'exposed' : 'wall',
+    condition: allFinished || !def.wallByDefault ? 'exposed' : 'wall',
     profileId,
   }));
 }
@@ -29,9 +30,8 @@ export function createInitialDesign(config: PricingConfig, materialId: string): 
   const layout = defaultLayout('rectangle');
   const base: QuoteDesign = {
     layout,
-    placement: 'against-walls',
     materialId,
-    edges: defaultEdges(layout.shape, config.defaultEdgeProfileId, 'against-walls'),
+    edges: defaultEdges(layout.shape, config.defaultEdgeProfileId),
     cutouts: [],
     enabledChargeIds: config.optionalCharges.filter((c) => c.defaultEnabled).map((c) => c.id),
     notes: '',
@@ -39,31 +39,19 @@ export function createInitialDesign(config: PricingConfig, materialId: string): 
   return addCutout(base, 'sink-undermount', config) ?? base;
 }
 
-/** Changing shape resets edges (their ids mean different geometry) but keeps cutouts. */
+/** Changing shape resets the counter's edges (their ids mean different geometry) but keeps cutouts. */
 export function changeShape(design: QuoteDesign, shape: ShapeType, config: PricingConfig): QuoteDesign {
   if (design.layout.shape === shape) return design;
   const layout = convertLayout(design.layout, shape, isLayoutValid);
-  return { ...design, layout, edges: defaultEdges(shape, config.defaultEdgeProfileId, design.placement) };
+  const next: QuoteDesign = { ...design, layout, edges: defaultEdges(shape, config.defaultEdgeProfileId) };
+  // A new counter shape may now cover the island: move the island to open space.
+  return next.island && islandOverlapsCounter(next) ? relocateIsland(next) : next;
 }
 
-/** Typical freestanding island size, used only when the layout is still the stock wall rectangle. */
-export const ISLAND_RECTANGLE = { width: 84, depth: 40 };
-
-/**
- * Island preset: same geometry, but freestanding. All edges become finished.
- * A stock-size rectangle swaps to a typical island size (and back); custom sizes are kept.
- * Edges are reset by the preset; individual edges can still be changed afterwards.
- */
-export function setPlacement(design: QuoteDesign, placement: Placement, config: PricingConfig): QuoteDesign {
-  if (design.placement === placement) return design;
-  let layout = design.layout;
-  if (layout.shape === 'rectangle') {
-    const stock = defaultLayout('rectangle');
-    const is = (size: { width: number; depth: number }) => layout.width === size.width && layout.depth === size.depth;
-    if (placement === 'island' && is(stock)) layout = { ...layout, ...ISLAND_RECTANGLE };
-    else if (placement === 'against-walls' && is(ISLAND_RECTANGLE)) layout = { ...layout, width: stock.width, depth: stock.depth };
-  }
-  return { ...design, placement, layout, edges: defaultEdges(layout.shape, config.defaultEdgeProfileId, placement) };
+function relocateIsland(design: QuoteDesign): QuoteDesign {
+  if (!design.island) return design;
+  const spot = findIslandPlacement(design.layout, design.island.layout);
+  return spot ? { ...design, island: { ...design.island, x: spot.x, y: spot.y } } : design;
 }
 
 /** Sets the quote's waste %. null (or the config default) clears the override. */
@@ -74,11 +62,13 @@ export function setWastePercent(design: QuoteDesign, percent: number | null, con
   return next;
 }
 
-export function withLayout(design: QuoteDesign, layout: Layout): QuoteDesign {
-  return { ...design, layout };
-}
+// ---------- Dimensions and edges (per piece) ----------
 
-export function withDimension(design: QuoteDesign, key: DimensionKey, value: number): QuoteDesign {
+export function withDimension(design: QuoteDesign, piece: PieceId, key: DimensionKey, value: number): QuoteDesign {
+  if (piece === 'island') {
+    if (!design.island) return design;
+    return { ...design, island: { ...design.island, layout: setDimension(design.island.layout, key, value) as RectangleLayout } };
+  }
   return { ...design, layout: setDimension(design.layout, key, value) };
 }
 
@@ -87,29 +77,71 @@ export function setMirrored(design: QuoteDesign, mirrored: boolean): QuoteDesign
   return { ...design, layout: { ...design.layout, mirrored } };
 }
 
-export function patchEdge(design: QuoteDesign, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>): QuoteDesign {
-  return { ...design, edges: design.edges.map((e) => (e.edgeId === edgeId ? { ...e, ...patch } : e)) };
+function mapEdges(design: QuoteDesign, piece: PieceId, fn: (edges: EdgeConfig[]) => EdgeConfig[]): QuoteDesign {
+  if (piece === 'island') return design.island ? { ...design, island: { ...design.island, edges: fn(design.island.edges) } } : design;
+  return { ...design, edges: fn(design.edges) };
 }
 
-/** Sets the profile on every exposed edge (wall edges are left alone). */
-export function setProfileOnExposedEdges(design: QuoteDesign, profileId: string): QuoteDesign {
-  return { ...design, edges: design.edges.map((e) => (e.condition === 'exposed' ? { ...e, profileId } : e)) };
+export function patchEdge(design: QuoteDesign, piece: PieceId, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>): QuoteDesign {
+  return mapEdges(design, piece, (edges) => edges.map((e) => (e.edgeId === edgeId ? { ...e, ...patch } : e)));
 }
 
-/** Adds a cutout at a free spot, or returns null when the countertop has no room. */
-export function addCutout(design: QuoteDesign, typeId: string, config: PricingConfig): QuoteDesign | null {
+/** Sets the profile on every finished edge of a piece (wall edges are left alone). */
+export function setProfileOnExposedEdges(design: QuoteDesign, piece: PieceId, profileId: string): QuoteDesign {
+  return mapEdges(design, piece, (edges) => edges.map((e) => (e.condition === 'exposed' ? { ...e, profileId } : e)));
+}
+
+// ---------- Island ----------
+
+/** Adds a separate island counter in open space, all edges finished. Returns null if no spot exists. */
+export function addIsland(design: QuoteDesign, config: PricingConfig): QuoteDesign | null {
+  if (design.island) return design;
+  const layout: RectangleLayout = { shape: 'rectangle', ...DEFAULT_ISLAND_SIZE };
+  const spot = findIslandPlacement(design.layout, layout);
+  if (!spot) return null;
+  return { ...design, island: { layout, x: spot.x, y: spot.y, edges: defaultEdges('rectangle', config.defaultEdgeProfileId, true) } };
+}
+
+/** Removes the island and the cutouts that were on it. */
+export function removeIsland(design: QuoteDesign): QuoteDesign {
+  if (!design.island) return design;
+  const { island: _removed, ...rest } = design;
+  return { ...rest, cutouts: design.cutouts.filter((c) => pieceOf(c) !== 'island') };
+}
+
+export function setIslandPosition(design: QuoteDesign, x: number, y: number): QuoteDesign {
+  return design.island ? { ...design, island: { ...design.island, x, y } } : design;
+}
+
+// ---------- Cutouts ----------
+
+/** Adds a cutout at a free spot on the given piece, or returns null when it has no room. */
+export function addCutout(design: QuoteDesign, typeId: string, config: PricingConfig, piece: PieceId = 'main'): QuoteDesign | null {
   const type = config.cutoutTypes.find((t) => t.id === typeId);
-  if (!type) return null;
+  const target = getPieces(design).find((p) => p.id === piece);
+  if (!type || !target) return null;
   const size = { width: type.defaultWidth, depth: type.defaultDepth };
+  const here = cutoutsOnPiece(design.cutouts, piece);
 
-  // A faucet hole belongs just behind a sink, if there is one.
-  const sink = design.cutouts.find((c) => c.typeId.startsWith('sink'));
+  // A faucet hole belongs just behind a sink on the same piece, if there is one.
+  const sink = here.find((c) => c.typeId.startsWith('sink'));
   const prefer = type.appearance === 'hole' && sink ? { x: sink.x, y: sink.y - sink.depth / 2 - 2.5 } : undefined;
 
-  const spot = findCutoutPlacement(size, design.layout, design.cutouts, prefer);
+  const spot = findCutoutPlacement(size, target.layout, here, prefer);
   if (!spot) return null;
-  const cutout: Cutout = { id: newId('cut'), typeId, x: spot.x, y: spot.y, ...size };
+  const cutout: Cutout = { id: newId('cut'), piece, typeId, x: spot.x, y: spot.y, ...size };
   return { ...design, cutouts: [...design.cutouts, cutout] };
+}
+
+/** Moves a cutout to the other piece (e.g. the sink onto the island), at a free spot. Null if no room. */
+export function moveCutoutToPiece(design: QuoteDesign, id: string, piece: PieceId): QuoteDesign | null {
+  const cutout = design.cutouts.find((c) => c.id === id);
+  const target = getPieces(design).find((p) => p.id === piece);
+  if (!cutout || !target) return null;
+  if (pieceOf(cutout) === piece) return design;
+  const spot = findCutoutPlacement(cutout, target.layout, cutoutsOnPiece(design.cutouts, piece));
+  if (!spot) return null;
+  return { ...design, cutouts: design.cutouts.map((c) => (c.id === id ? { ...c, piece, x: spot.x, y: spot.y } : c)) };
 }
 
 export function patchCutout(design: QuoteDesign, id: string, patch: Partial<Omit<Cutout, 'id'>>): QuoteDesign {

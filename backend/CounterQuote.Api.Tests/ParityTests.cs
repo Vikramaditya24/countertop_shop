@@ -40,6 +40,12 @@ public class ParityTests
         Assert.Contains(Parity.EstimateCases, c => c.Estimate.Issues.Count > 0);
         Assert.Contains(Parity.CutoutCases.SelectMany(c => c.Problems), p => p.Problem == CutoutProblems.Outside);
         Assert.Contains(Parity.CutoutCases.SelectMany(c => c.Problems), p => p.Problem == CutoutProblems.Overlap);
+        // Islands: priced with edges omitted, cutouts on both pieces, and overlap/clear geometry both ways.
+        Assert.Contains(Parity.EstimateCases, c => c.Design.Island is { Edges.Count: 0 });
+        Assert.Contains(Parity.EstimateCases, c => c.Design.Island is not null && c.Design.Cutouts.Any(k => k.Piece == PieceIds.Island));
+        Assert.Contains(Parity.EstimateCases, c => c.Estimate.Pieces.Count == 2);
+        Assert.Contains(Parity.IslandCases, c => c.Overlap);
+        Assert.Contains(Parity.IslandCases, c => !c.Overlap);
     }
 
     [Fact]
@@ -78,6 +84,21 @@ public class ParityTests
     }
 
     [Fact]
+    public void Island_overlap_and_clearance_match_the_frontend()
+    {
+        for (int i = 0; i < Parity.IslandCases.Count; i++)
+        {
+            IslandCase c = Parity.IslandCases[i];
+            var design = new QuoteDesign { Layout = c.Layout, Island = c.Island };
+            Assert.True(c.Overlap == Pieces.IslandOverlapsCounter(design),
+                $"Island case {i} ({c.Layout.Shape}): frontend overlap={c.Overlap}, backend says {!c.Overlap}.");
+            double actual = Pieces.IslandClearance(design)!.Value;
+            Assert.True(Math.Abs(c.Clearance - actual) < 1e-9,
+                $"Island case {i} ({c.Layout.Shape}): frontend clearance {c.Clearance}, backend {actual}.");
+        }
+    }
+
+    [Fact]
     public void Seed_data_is_the_frontend_example_catalog()
     {
         Same("materials", Parity.Materials, SeedData.DefaultMaterials());
@@ -91,6 +112,15 @@ public class ParityTests
         public List<EstimateCase> EstimateCases { get; set; } = [];
         public List<LayoutCase> LayoutValidation { get; set; } = [];
         public List<CutoutCase> CutoutCases { get; set; } = [];
+        public List<IslandCase> IslandCases { get; set; } = [];
+    }
+
+    private class IslandCase
+    {
+        public Layout Layout { get; set; } = new();
+        public IslandPiece Island { get; set; } = new();
+        public bool Overlap { get; set; }
+        public double Clearance { get; set; }
     }
 
     private class EstimateCase

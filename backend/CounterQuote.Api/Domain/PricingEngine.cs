@@ -14,9 +14,13 @@ namespace CounterQuote.Api.Domain;
 ///   Fabrication   net area x fabrication rate (cutting, polishing, seams, standard eased edge)
 ///   Edge profiles exposed edge length x profile rate. Wall edges are never charged;
 ///                 a 0-rate profile is "included" in fabrication.
-///   Cutouts       quantity x per-type rate
+///   Cutouts       quantity x per-type rate (on either piece)
 ///   Optional      flat or per-sq-ft charges switched on for the quote
 ///   Tax           subtotal x tax rate
+///
+/// Pieces: the main counter and an optional island are priced together. Their areas add up for
+/// material, waste, fabrication and per-sq-ft services; each piece's exposed edges are charged by
+/// profile (island edges default to finished). See <see cref="Pieces"/>.
 ///
 /// Conventions kept from the frontend so both sides give identical numbers:
 ///   - Area is the gross outline area; cutouts are NOT deducted.
@@ -48,7 +52,13 @@ public static class PricingEngine
         var issues = new List<string>();
         var items = new List<LineItem>();
 
-        double areaSqFt = RoundMoney(Geometry.GetAreaSqFt(input.Layout));
+        List<Piece> pieces = Pieces.GetPieces(input);
+        var pieceAreas = pieces
+            .Select(p => new PieceArea { Id = p.Id, Label = p.Label, AreaSqFt = RoundMoney(Geometry.GetAreaSqFt(p.Layout)) })
+            .ToList();
+        double rawArea = 0;
+        foreach (Piece piece in pieces) rawArea += Geometry.GetAreaSqFt(piece.Layout);
+        double areaSqFt = RoundMoney(rawArea);
         double wastePercent = config.WastePercent;
         if (input.WastePercentOverride is double overridePercent)
         {
@@ -62,7 +72,9 @@ public static class PricingEngine
         if (material is not null)
         {
             items.Add(Line("material", "material", $"{material.Name} slab", areaSqFt, "sqft", material.RatePerSqFt,
-                detail: "Supply only. Fabrication and installation are charged separately below."));
+                detail: (pieces.Count > 1
+                    ? string.Join(" + ", pieceAreas.Select(p => $"{p.Label} {Num(p.AreaSqFt)} sq ft")) + ". "
+                    : "") + "Supply only. Fabrication and installation are charged separately below."));
             double wasteSqFt = RoundMoney(areaSqFt * wastePercent / 100);
             if (wasteSqFt > 0)
             {
@@ -79,20 +91,23 @@ public static class PricingEngine
         var exposedByProfile = new Dictionary<string, (double Inches, List<string> Labels)>();
         var profileOrder = new List<string>();
         double exposedInches = 0;
-        foreach (EdgeGeometry edge in Geometry.GetEdges(input.Layout))
+        foreach (Piece piece in pieces)
         {
-            EdgeConfig? chosen = input.Edges.FirstOrDefault(e => e.EdgeId == edge.Id);
-            string condition = chosen?.Condition ?? (edge.WallByDefault ? EdgeConditions.Wall : EdgeConditions.Exposed);
-            if (condition != EdgeConditions.Exposed) continue;
-            string profileId = chosen?.ProfileId ?? config.DefaultEdgeProfileId;
-            if (!exposedByProfile.TryGetValue(profileId, out var entry))
+            foreach (EdgeGeometry edge in Geometry.GetEdges(piece.Layout))
             {
-                entry = (0, new List<string>());
-                profileOrder.Add(profileId);
+                EdgeConfig? chosen = piece.Edges.FirstOrDefault(e => e.EdgeId == edge.Id);
+                string defaultCondition = piece.FinishedByDefault || !edge.WallByDefault ? EdgeConditions.Exposed : EdgeConditions.Wall;
+                if ((chosen?.Condition ?? defaultCondition) != EdgeConditions.Exposed) continue;
+                string profileId = chosen?.ProfileId ?? config.DefaultEdgeProfileId;
+                if (!exposedByProfile.TryGetValue(profileId, out var entry))
+                {
+                    entry = (0, new List<string>());
+                    profileOrder.Add(profileId);
+                }
+                entry.Labels.Add(pieces.Count > 1 ? $"{piece.Label} {edge.Label.ToLowerInvariant()}" : edge.Label);
+                exposedByProfile[profileId] = (entry.Inches + edge.Length, entry.Labels);
+                exposedInches += edge.Length;
             }
-            entry.Labels.Add(edge.Label);
-            exposedByProfile[profileId] = (entry.Inches + edge.Length, entry.Labels);
-            exposedInches += edge.Length;
         }
         foreach (EdgeProfile profile in config.EdgeProfiles)
         {
@@ -135,6 +150,7 @@ public static class PricingEngine
         {
             Currency = config.Currency,
             AreaSqFt = areaSqFt,
+            Pieces = pieceAreas,
             WastePercent = wastePercent,
             ExposedEdgeLinearFeet = RoundMoney(exposedInches / 12),
             Items = items,

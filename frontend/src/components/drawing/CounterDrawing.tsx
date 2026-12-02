@@ -1,5 +1,5 @@
 import { type KeyboardEvent, type PointerEvent, useMemo, useRef } from 'react';
-import type { Cutout, CutoutType, DimensionKey, EdgeConfig, Layout, Material, PricingConfig, Point } from '../../domain/types';
+import type { Cutout, CutoutType, DimensionKey, EdgeConfig, Layout, Material, PieceId, PricingConfig, Point } from '../../domain/types';
 import { useElementSize } from '../../hooks/useElementSize';
 import {
   type DimensionAnnotation,
@@ -9,9 +9,9 @@ import {
   getDragHandles,
   getEdges,
   getOutline,
-  setDimension,
 } from '../../geometry/layout';
-import { type CutoutProblem, cutoutRect, getCutoutProblem, isLayoutValid } from '../../geometry/validation';
+import { type Piece, cutoutsOnPiece, pieceOf } from '../../geometry/pieces';
+import { type CutoutProblem, cutoutRect, getCutoutProblem } from '../../geometry/validation';
 import { formatInches } from '../../pricing/format';
 import type { Selection } from './selection';
 
@@ -24,56 +24,86 @@ const NUDGE = 0.25;
 const snapTo = (value: number, step: number) => Math.round(value / step) * step;
 
 interface Props {
-  layout: Layout;
-  edges: EdgeConfig[];
+  /** The main counter and, when present, the separate island. */
+  pieces: Piece[];
   cutouts: Cutout[];
   config: PricingConfig;
   material?: Material;
   selection: Selection;
   onSelect: (selection: Selection) => void;
-  onDimensionChange: (key: DimensionKey, value: number) => void;
-  onFocusDimension: (key: DimensionKey) => void;
+  onDimensionChange: (piece: PieceId, key: DimensionKey, value: number) => void;
+  /** Whether a drag may set this dimension (valid size, no overlap with the other piece). */
+  isDimensionAllowed: (piece: PieceId, key: DimensionKey, value: number) => boolean;
+  onFocusDimension: (piece: PieceId, key: DimensionKey) => void;
   onMoveCutout: (id: string, x: number, y: number) => void;
   onRemoveCutout: (id: string) => void;
+  onMoveIsland: (x: number, y: number) => void;
+  isIslandPositionAllowed: (x: number, y: number) => boolean;
 }
 
 export function CounterDrawing(props: Props) {
-  const { layout, edges, cutouts, config, material, selection, onSelect } = props;
+  const { pieces, cutouts, config, material, selection, onSelect } = props;
   const [wrapRef, size] = useElementSize<HTMLDivElement>();
+  const islandDrag = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
 
   const geometry = useMemo(
-    () => ({
-      outline: getOutline(layout),
-      edges: getEdges(layout),
-      dimensions: getDimensionAnnotations(layout),
-      handles: getDragHandles(layout),
-    }),
-    [layout],
+    () =>
+      pieces.map((piece) => ({
+        piece,
+        outline: getOutline(piece.layout),
+        edges: getEdges(piece.layout),
+        dimensions: getDimensionAnnotations(piece.layout),
+        handles: getDragHandles(piece.layout),
+      })),
+    [pieces],
   );
 
+  // Fit every piece in the room into the stage.
+  const x0 = Math.min(...pieces.map((p) => p.origin.x));
+  const y0 = Math.min(...pieces.map((p) => p.origin.y));
+  const x1 = Math.max(...pieces.map((p) => p.origin.x + p.layout.width));
+  const y1 = Math.max(...pieces.map((p) => p.origin.y + p.layout.depth));
   const availW = Math.max(size.width - PAD.left - PAD.right, 60);
   const availH = Math.max(size.height - PAD.top - PAD.bottom, 60);
-  const scale = Math.min(availW / layout.width, availH / layout.depth, MAX_SCALE);
-  const originX = PAD.left + (availW - layout.width * scale) / 2;
-  const originY = PAD.top + (availH - layout.depth * scale) / 2;
-  const toPx = (pt: Point): Point => ({ x: originX + pt.x * scale, y: originY + pt.y * scale });
+  const scale = Math.min(availW / (x1 - x0), availH / (y1 - y0), MAX_SCALE);
+  const originX = PAD.left + (availW - (x1 - x0) * scale) / 2 - x0 * scale;
+  const originY = PAD.top + (availH - (y1 - y0) * scale) / 2 - y0 * scale;
+  const toPx = (piece: Piece) => (pt: Point): Point => ({ x: originX + (pt.x + piece.origin.x) * scale, y: originY + (pt.y + piece.origin.y) * scale });
   const path = (points: Point[]) => points.map((pt, i) => `${i ? 'L' : 'M'}${pt.x.toFixed(2)} ${pt.y.toFixed(2)}`).join(' ') + ' Z';
 
-  const edgeConfig = (id: string, wallByDefault: boolean): EdgeConfig =>
-    edges.find((e) => e.edgeId === id) ?? { edgeId: id, condition: wallByDefault ? 'wall' : 'exposed', profileId: config.defaultEdgeProfileId };
+  const edgeConfig = (piece: Piece, id: string, wallByDefault: boolean): EdgeConfig =>
+    piece.edges.find((e) => e.edgeId === id) ?? { edgeId: id, condition: !piece.finishedByDefault && wallByDefault ? 'wall' : 'exposed', profileId: config.defaultEdgeProfileId };
   const profileFor = (id: string) => config.edgeProfiles.find((p) => p.id === id);
   const typeFor = (id: string) => config.cutoutTypes.find((t) => t.id === id);
 
   const problems = useMemo(() => {
     const map = new Map<string, CutoutProblem>();
-    for (const c of cutouts) {
-      const problem = getCutoutProblem(c, layout, cutouts);
-      if (problem) map.set(c.id, problem);
+    for (const piece of pieces) {
+      const here = cutoutsOnPiece(cutouts, piece.id);
+      for (const c of here) {
+        const problem = getCutoutProblem(c, piece.layout, here);
+        if (problem) map.set(c.id, problem);
+      }
     }
     return map;
-  }, [cutouts, layout]);
+  }, [cutouts, pieces]);
 
-  const selectedEdge = selection?.kind === 'edge' ? geometry.edges.find((e) => e.id === selection.id) : undefined;
+  const selectedEdge = selection?.kind === 'edge'
+    ? (() => {
+        const g = geometry.find((x) => x.piece.id === selection.piece);
+        const edge = g?.edges.find((e) => e.id === selection.id);
+        return g && edge ? { g, edge } : undefined;
+      })()
+    : undefined;
+
+  const island = pieces.find((p) => p.id === 'island');
+  const moveIsland = (x: number, y: number) => {
+    if (!island) return;
+    const free = (nx: number, ny: number) => props.isIslandPositionAllowed(nx, ny);
+    if (free(x, y)) props.onMoveIsland(x, y);
+    else if (free(x, island.origin.y)) props.onMoveIsland(x, island.origin.y); // slide along the counter
+    else if (free(island.origin.x, y)) props.onMoveIsland(island.origin.x, y);
+  };
 
   return (
     <div ref={wrapRef} className="drawing-wrap">
@@ -83,7 +113,7 @@ export function CounterDrawing(props: Props) {
           width={size.width}
           height={size.height}
           role="group"
-          aria-label={`Countertop drawing, ${layout.shape}`}
+          aria-label={`Countertop drawing${island ? ' with island' : ''}`}
           onPointerDown={(e) => {
             if (e.target === e.currentTarget) onSelect(null);
           }}
@@ -94,131 +124,195 @@ export function CounterDrawing(props: Props) {
             </pattern>
           </defs>
 
-          {/* Walls: hatched band outside every wall edge */}
-          {geometry.edges.map((edge) => {
-            if (edgeConfig(edge.id, edge.wallByDefault).condition !== 'wall') return null;
-            const a = toPx(edge.a);
-            const b = toPx(edge.b);
-            const o = { x: edge.normal.x * WALL_BAND, y: edge.normal.y * WALL_BAND };
+          {geometry.map(({ piece, outline, edges: pieceEdges }) => {
+            const px = toPx(piece);
+            const isIsland = piece.id === 'island';
+            const tl = px({ x: 0, y: 0 });
             return (
-              <path
-                key={`wall-${edge.id}`}
-                d={path([a, b, { x: b.x + o.x, y: b.y + o.y }, { x: a.x + o.x, y: a.y + o.y }])}
-                fill="url(#wall-hatch)"
-                stroke="var(--wall)"
-                strokeWidth="1"
-              />
-            );
-          })}
+              <g key={`piece-${piece.id}`}>
+                {/* Walls: hatched band outside every wall edge */}
+                {pieceEdges.map((edge) => {
+                  if (edgeConfig(piece, edge.id, edge.wallByDefault).condition !== 'wall') return null;
+                  const a = px(edge.a);
+                  const b = px(edge.b);
+                  const o = { x: edge.normal.x * WALL_BAND, y: edge.normal.y * WALL_BAND };
+                  return (
+                    <path
+                      key={`wall-${edge.id}`}
+                      d={path([a, b, { x: b.x + o.x, y: b.y + o.y }, { x: a.x + o.x, y: a.y + o.y }])}
+                      fill="url(#wall-hatch)"
+                      stroke="var(--wall)"
+                      strokeWidth="1"
+                    />
+                  );
+                })}
 
-          {/* Countertop */}
-          <path d={path(geometry.outline.map(toPx))} fill={material?.swatch ?? 'var(--stone)'} stroke="var(--ink)" strokeWidth="1.5" strokeLinejoin="miter" />
-
-          {/* Premium edge profiles, drawn just inside the outline */}
-          {geometry.edges.map((edge) => {
-            const cfg = edgeConfig(edge.id, edge.wallByDefault);
-            const profile = profileFor(cfg.profileId);
-            if (cfg.condition !== 'exposed' || !profile || profile.ratePerLinearFoot === 0) return null;
-            const a = toPx(edge.a);
-            const b = toPx(edge.b);
-            const inset = 3.5;
-            const lengthPx = edge.length * scale;
-            return (
-              <g key={`profile-${edge.id}`} pointerEvents="none">
-                <line
-                  x1={a.x - edge.normal.x * inset} y1={a.y - edge.normal.y * inset}
-                  x2={b.x - edge.normal.x * inset} y2={b.y - edge.normal.y * inset}
-                  stroke="var(--premium)" strokeWidth="3" strokeLinecap="butt"
+                {/* Countertop (the island can be dragged and nudged) */}
+                <path
+                  className={isIsland ? 'piece-island' : undefined}
+                  d={path(outline.map(px))}
+                  fill={material?.swatch ?? 'var(--stone)'}
+                  stroke="var(--ink)"
+                  strokeWidth="1.5"
+                  strokeLinejoin="miter"
+                  tabIndex={isIsland ? 0 : undefined}
+                  role={isIsland ? 'button' : undefined}
+                  aria-label={isIsland ? 'Island counter. Drag to move, or use arrow keys.' : undefined}
+                  onPointerDown={isIsland ? (e: PointerEvent<SVGPathElement>) => {
+                    e.stopPropagation();
+                    onSelect(null);
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    islandDrag.current = { x: e.clientX, y: e.clientY, ox: piece.origin.x, oy: piece.origin.y };
+                  } : undefined}
+                  onPointerMove={isIsland ? (e: PointerEvent<SVGPathElement>) => {
+                    const d = islandDrag.current;
+                    if (!d) return;
+                    const x = snapTo(d.ox + (e.clientX - d.x) / scale, 1);
+                    const y = snapTo(d.oy + (e.clientY - d.y) / scale, 1);
+                    if (x !== piece.origin.x || y !== piece.origin.y) moveIsland(x, y);
+                  } : undefined}
+                  onPointerUp={isIsland ? () => { islandDrag.current = null; } : undefined}
+                  onPointerCancel={isIsland ? () => { islandDrag.current = null; } : undefined}
+                  onKeyDown={isIsland ? (e: KeyboardEvent<SVGPathElement>) => {
+                    const step = e.shiftKey ? 6 : 1;
+                    const moves: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+                    if (moves[e.key]) {
+                      e.preventDefault();
+                      moveIsland(piece.origin.x + moves[e.key][0], piece.origin.y + moves[e.key][1]);
+                    }
+                  } : undefined}
                 />
-                {lengthPx > 110 && selectedEdge?.id !== edge.id && (
-                  <text
-                    className="svg-chip premium-chip"
-                    x={(a.x + b.x) / 2 - edge.normal.x * 17}
-                    y={(a.y + b.y) / 2 - edge.normal.y * 17}
-                    textAnchor="middle" dominantBaseline="central"
-                  >
-                    {profile.name}
-                  </text>
+                {isIsland && piece.layout.width * scale > 80 && (
+                  <text className="svg-chip island-chip" x={tl.x + 10} y={tl.y + 16} pointerEvents="none">Island</text>
                 )}
+
+                {/* Premium edge profiles, drawn just inside the outline */}
+                {pieceEdges.map((edge) => {
+                  const cfg = edgeConfig(piece, edge.id, edge.wallByDefault);
+                  const profile = profileFor(cfg.profileId);
+                  if (cfg.condition !== 'exposed' || !profile || profile.ratePerLinearFoot === 0) return null;
+                  const a = px(edge.a);
+                  const b = px(edge.b);
+                  const inset = 3.5;
+                  const isSelected = selectedEdge?.g.piece.id === piece.id && selectedEdge.edge.id === edge.id;
+                  return (
+                    <g key={`profile-${edge.id}`} pointerEvents="none">
+                      <line
+                        x1={a.x - edge.normal.x * inset} y1={a.y - edge.normal.y * inset}
+                        x2={b.x - edge.normal.x * inset} y2={b.y - edge.normal.y * inset}
+                        stroke="var(--premium)" strokeWidth="3" strokeLinecap="butt"
+                      />
+                      {edge.length * scale > 110 && !isSelected && (
+                        <text
+                          className="svg-chip premium-chip"
+                          x={(a.x + b.x) / 2 - edge.normal.x * 17}
+                          y={(a.y + b.y) / 2 - edge.normal.y * 17}
+                          textAnchor="middle" dominantBaseline="central"
+                        >
+                          {profile.name}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
               </g>
             );
           })}
 
-          {/* Selected edge */}
+          {/* Selected edge highlight */}
           {selectedEdge && (
-            <g pointerEvents="none">
-              <line
-                x1={toPx(selectedEdge.a).x} y1={toPx(selectedEdge.a).y}
-                x2={toPx(selectedEdge.b).x} y2={toPx(selectedEdge.b).y}
-                stroke="var(--accent)" strokeWidth="5" strokeLinecap="round" opacity="0.9"
-              />
-            </g>
+            <line
+              pointerEvents="none"
+              x1={toPx(selectedEdge.g.piece)(selectedEdge.edge.a).x} y1={toPx(selectedEdge.g.piece)(selectedEdge.edge.a).y}
+              x2={toPx(selectedEdge.g.piece)(selectedEdge.edge.b).x} y2={toPx(selectedEdge.g.piece)(selectedEdge.edge.b).y}
+              stroke="var(--accent)" strokeWidth="5" strokeLinecap="round" opacity="0.9"
+            />
           )}
 
           {/* Edge hit areas (keyboard + pointer) */}
-          {geometry.edges.map((edge) => {
-            const a = toPx(edge.a);
-            const b = toPx(edge.b);
-            const cfg = edgeConfig(edge.id, edge.wallByDefault);
-            const select = () => onSelect({ kind: 'edge', id: edge.id });
+          {geometry.map(({ piece, edges: pieceEdges }) =>
+            pieceEdges.map((edge) => {
+              const px = toPx(piece);
+              const a = px(edge.a);
+              const b = px(edge.b);
+              const cfg = edgeConfig(piece, edge.id, edge.wallByDefault);
+              const select = () => onSelect({ kind: 'edge', piece: piece.id, id: edge.id });
+              const name = `${pieces.length > 1 ? `${piece.label} ` : ''}${edge.label}`;
+              return (
+                <line
+                  key={`hit-${piece.id}-${edge.id}`}
+                  className="edge-hit"
+                  x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`${name} edge, ${formatInches(edge.length)}, ${cfg.condition === 'wall' ? 'against wall' : `finished with ${profileFor(cfg.profileId)?.name ?? 'unknown'} profile`}`}
+                  aria-pressed={selection?.kind === 'edge' && selection.piece === piece.id && selection.id === edge.id}
+                  onPointerDown={(e) => { e.stopPropagation(); select(); }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(); }
+                    if (e.key === 'Escape') onSelect(null);
+                  }}
+                />
+              );
+            }),
+          )}
+
+          {/* Cutouts, each in its own piece's coordinates */}
+          {cutouts.map((cutout) => {
+            const piece = pieces.find((p) => p.id === pieceOf(cutout)) ?? pieces[0];
             return (
-              <line
-                key={`hit-${edge.id}`}
-                className="edge-hit"
-                x1={a.x} y1={a.y} x2={b.x} y2={b.y}
-                tabIndex={0}
-                role="button"
-                aria-label={`${edge.label} edge, ${formatInches(edge.length)}, ${cfg.condition === 'wall' ? 'against wall' : `finished with ${profileFor(cfg.profileId)?.name ?? 'unknown'} profile`}`}
-                aria-pressed={selection?.kind === 'edge' && selection.id === edge.id}
-                onPointerDown={(e) => { e.stopPropagation(); select(); }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(); }
-                  if (e.key === 'Escape') onSelect(null);
-                }}
+              <CutoutShape
+                key={cutout.id}
+                cutout={cutout}
+                type={typeFor(cutout.typeId)}
+                scale={scale}
+                toPx={toPx(piece)}
+                selected={selection?.kind === 'cutout' && selection.id === cutout.id}
+                problem={problems.get(cutout.id)}
+                layout={piece.layout}
+                all={cutoutsOnPiece(cutouts, piece.id)}
+                onSelect={() => onSelect({ kind: 'cutout', id: cutout.id })}
+                onMove={props.onMoveCutout}
+                onRemove={() => props.onRemoveCutout(cutout.id)}
+                onDeselect={() => onSelect(null)}
               />
             );
           })}
 
-          {/* Cutouts */}
-          {cutouts.map((cutout) => (
-            <CutoutShape
-              key={cutout.id}
-              cutout={cutout}
-              type={typeFor(cutout.typeId)}
-              scale={scale}
-              toPx={toPx}
-              selected={selection?.kind === 'cutout' && selection.id === cutout.id}
-              problem={problems.get(cutout.id)}
-              layout={layout}
-              all={cutouts}
-              onSelect={() => onSelect({ kind: 'cutout', id: cutout.id })}
-              onMove={props.onMoveCutout}
-              onRemove={() => props.onRemoveCutout(cutout.id)}
-              onDeselect={() => onSelect(null)}
-            />
-          ))}
-
           {/* Selected edge label, above cutouts */}
           {selectedEdge && (() => {
-            const cfg = edgeConfig(selectedEdge.id, selectedEdge.wallByDefault);
+            const { g, edge } = selectedEdge;
+            const cfg = edgeConfig(g.piece, edge.id, edge.wallByDefault);
             const profile = cfg.condition === 'wall' ? 'Wall' : profileFor(cfg.profileId)?.name ?? '';
-            const m = toPx(selectedEdge.mid);
+            const m = toPx(g.piece)(edge.mid);
             return (
-              <text className="svg-chip accent-chip" pointerEvents="none" x={m.x - selectedEdge.normal.x * 24} y={m.y - selectedEdge.normal.y * 24} textAnchor="middle" dominantBaseline="central">
-                {selectedEdge.label} · {formatInches(selectedEdge.length)} · {profile}
+              <text className="svg-chip accent-chip" pointerEvents="none" x={m.x - edge.normal.x * 24} y={m.y - edge.normal.y * 24} textAnchor="middle" dominantBaseline="central">
+                {edge.label} · {formatInches(edge.length)} · {profile}
               </text>
             );
           })()}
 
           {/* Dimensions */}
-          {geometry.dimensions.map((ann) => (
-            <DimensionLine key={ann.id} ann={ann} toPx={toPx} onActivate={props.onFocusDimension} />
-          ))}
+          {geometry.map(({ piece, dimensions }) =>
+            dimensions.map((ann) => (
+              <DimensionLine key={`${piece.id}-${ann.id}`} ann={ann} toPx={toPx(piece)} onActivate={(k) => props.onFocusDimension(piece.id, k)} />
+            )),
+          )}
 
           {/* Drag handles */}
-          {geometry.handles.map((handle) => (
-            <Handle key={handle.field} handle={handle} layout={layout} scale={scale} toPx={toPx} onChange={props.onDimensionChange} />
-          ))}
+          {geometry.map(({ piece, handles }) =>
+            handles.map((handle) => (
+              <Handle
+                key={`${piece.id}-${handle.field}`}
+                handle={handle}
+                layout={piece.layout}
+                scale={scale}
+                toPx={toPx(piece)}
+                onChange={(k, v) => props.onDimensionChange(piece.id, k, v)}
+                isAllowed={(k, v) => props.isDimensionAllowed(piece.id, k, v)}
+              />
+            )),
+          )}
         </svg>
       )}
     </div>
@@ -266,8 +360,8 @@ function DimensionLine({ ann, toPx, onActivate }: { ann: DimensionAnnotation; to
 
 // ---------- Resize handle ----------
 
-function Handle({ handle, layout, scale, toPx, onChange }: {
-  handle: DragHandle; layout: Layout; scale: number; toPx: (p: Point) => Point; onChange: (k: DimensionKey, v: number) => void;
+function Handle({ handle, layout, scale, toPx, onChange, isAllowed }: {
+  handle: DragHandle; layout: Layout; scale: number; toPx: (p: Point) => Point; onChange: (k: DimensionKey, v: number) => void; isAllowed: (k: DimensionKey, v: number) => boolean;
 }) {
   const drag = useRef<{ start: number; x: number; y: number } | null>(null);
   const at = toPx(handle.at);
@@ -281,7 +375,7 @@ function Handle({ handle, layout, scale, toPx, onChange }: {
     if (!d) return;
     const deltaPx = handle.axis === 'x' ? e.clientX - d.x : e.clientY - d.y;
     const value = snapTo(d.start + (handle.sign * deltaPx) / scale, 0.5);
-    if (value !== getDimension(layout, handle.field) && isLayoutValid(setDimension(layout, handle.field, value))) {
+    if (value !== getDimension(layout, handle.field) && isAllowed(handle.field, value)) {
       onChange(handle.field, value);
     }
   };

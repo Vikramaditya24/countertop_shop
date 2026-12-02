@@ -60,9 +60,15 @@ Other rules: area is the gross outline (cutouts are not deducted). Every shape's
 
 Each material has a `type` (Quartz, Granite, ...), a `colorFamily` (white, beige, grey, black, brown, ...), a price, a swatch colour and a placeholder `pattern` (solid / speckled / veined). Set an optional `imageUrl` on a material to show a real slab photo instead of the placeholder. Data lives in `services/mock/catalogData.ts`; search/filter logic is in `domain/materialFilter.ts` (search matches name, type and colour; chips filter by colour family). The original five material ids/names are kept so existing jobs and saved quotes still resolve.
 
-## Island preset
+## Island (a second countertop piece)
 
-An island is not a new shape: it is any existing layout (usually a rectangle) with `placement: 'island'` on the quote. Choosing **Island** makes every perimeter edge finished by default (no wall edges) and, if the rectangle is still the stock 96 x 25.5, swaps it to a typical 84 x 40; custom sizes are kept. Switching back restores wall defaults. The preset resets edge choices (undoable); afterwards every edge can still be set to Wall/Finished with its own profile, and cutouts and pricing work as usual. Quotes saved before this existed load as "against walls".
+A quote has a main counter (rectangle, L or U) and, optionally, a separate freestanding **island**. The island is not a new shape type: it reuses the rectangle geometry and sits in the same room, placed by its back-left corner (`island.x`, `island.y`) relative to the counter's back-left corner. It has its own dimensions, its own per-edge Wall/Finished + profile settings (every island edge starts finished), and its own cutouts.
+
+- **Add / remove:** the Island section adds one in open space (the middle of a U's opening, the open corner of an L, or in front of a straight run). Removing it also removes the cutouts on it.
+- **Move / resize:** drag the island in the drawing (or use arrow keys when focused), or type its position and size. The island may not overlap the counter (typed values, drags and handle-resizes are rejected). A walkway warning appears when the gap to the counter is under 36 in. If a counter shape change would cover the island, it is moved to free space.
+- **Cutouts:** "Add to counter / Add to island" chooses where new cutouts go, and each cutout has an **On** selector to move it between pieces (e.g. put the sink or cooktop on the island). Cutout positions are relative to the piece they are on.
+- **Pricing:** areas of both pieces add up for material, waste, fabrication and any per-sq-ft services; each piece's finished edges are charged by profile (edge detail lists which piece/edge); cutouts are priced the same on either piece. The estimate shows the area split.
+- **Data:** `QuoteDesign.island` (`{layout, x, y, edges}`) and `Cutout.piece` (`'main' | 'island'`, absent = main). Both are optional, so older saved quotes load unchanged. Only one island is supported and it is always a rectangle.
 
 ## Waste allowance
 
@@ -79,7 +85,8 @@ Click an edge (or use the Edges list) to set Wall/Finished and its profile. Drag
 ## Known limitations
 
 - Seams, slab yield/nesting, backsplashes, inside-corner radii and sink-specific templates are not modelled.
-- L-shape can be mirrored; other orientations/corner configurations (e.g. island shapes) are not supported.
+- L-shape can be mirrored; other orientations/corner configurations are not supported. One rectangular island only; no room walls or doors are modelled, so the island is placed relative to the counter.
+- Automatic cutout placement centres the first cutout on a piece, so a second large cutout may not fit until the first is moved.
 - Quotes are stored in the browser only (per-device) until a backend quote API exists. A cleared browser loses them; the job record remains.
 - Pricing rates are edited in code, not in the UI.
 - No automated UI/E2E tests; geometry and pricing have unit tests.

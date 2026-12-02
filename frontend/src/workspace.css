@@ -238,3 +238,12 @@ select:disabled { background: #eef0f1; color: var(--muted); }
 }
 .waste { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: end; margin-top: 4px; }
 .waste .btn { white-space: nowrap; }
+
+/* ---------- Island piece ---------- */
+.piece-island { cursor: grab; touch-action: none; }
+.piece-island:active { cursor: grabbing; }
+.piece-island:focus-visible { outline: none; stroke: var(--accent); stroke-width: 2.5; }
+.island-chip { fill: var(--ink-2); }
+.btn-add.wide { width: 100%; justify-content: center; }
+.hint.warn { color: var(--warn); }
+.link-btn svg { vertical-align: -2px; }

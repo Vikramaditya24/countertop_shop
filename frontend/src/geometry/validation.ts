@@ -141,6 +141,11 @@ function rectsOverlap(a: Rect, b: Rect, gap: number): boolean {
 
 export type CutoutProblem = 'outside' | 'overlap';
 
+export const CUTOUT_PROBLEM_TEXT: Record<CutoutProblem, string> = {
+  outside: 'Must stay inside the countertop, at least 1 in from the edges.',
+  overlap: 'Overlaps another cutout.',
+};
+
 export function getCutoutProblem(cutout: Cutout, layout: Layout, others: Cutout[]): CutoutProblem | null {
   const rect = cutoutRect(cutout);
   const inflated: Rect = {

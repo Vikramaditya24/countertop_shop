@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useReducer, useRef } from 'react';
-import type { DimensionKey, EdgeConfig, Placement, PricingConfig, QuoteDesign, ShapeType } from '../domain/types';
+import type { DimensionKey, EdgeConfig, PieceId, PricingConfig, QuoteDesign, ShapeType } from '../domain/types';
 import * as ops from './designOperations';
 
 interface History {
@@ -63,17 +63,32 @@ export function useQuoteEditor(initial: QuoteDesign, config: PricingConfig) {
   const actions = useMemo(
     () => ({
       setShape: (shape: ShapeType) => edit((d) => ops.changeShape(d, shape, config)),
-      setPlacement: (placement: Placement) => edit((d) => ops.setPlacement(d, placement, config)),
       /** null resets to the pricing config default. */
       setWastePercent: (percent: number | null) => edit((d) => ops.setWastePercent(d, percent, config), 'waste'),
-      setDimension: (key: DimensionKey, value: number) => edit((d) => ops.withDimension(d, key, value), `dim:${key}`),
+      setDimension: (piece: PieceId, key: DimensionKey, value: number) => edit((d) => ops.withDimension(d, piece, key, value), `dim:${piece}:${key}`),
+      /** Returns false when no free spot was found for the island. */
+      addIsland: (): boolean => {
+        const next = ops.addIsland(latest.current, config);
+        if (!next) return false;
+        edit(() => next);
+        return true;
+      },
+      removeIsland: () => edit((d) => ops.removeIsland(d)),
+      setIslandPosition: (x: number, y: number) => edit((d) => ops.setIslandPosition(d, x, y), 'island-move'),
       setMirrored: (mirrored: boolean) => edit((d) => ops.setMirrored(d, mirrored)),
       setMaterial: (materialId: string) => edit((d) => ({ ...d, materialId })),
-      patchEdge: (edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => edit((d) => ops.patchEdge(d, edgeId, patch)),
-      setProfileOnExposedEdges: (profileId: string) => edit((d) => ops.setProfileOnExposedEdges(d, profileId)),
+      patchEdge: (piece: PieceId, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => edit((d) => ops.patchEdge(d, piece, edgeId, patch)),
+      setProfileOnExposedEdges: (piece: PieceId, profileId: string) => edit((d) => ops.setProfileOnExposedEdges(d, piece, profileId)),
       /** Returns false when there is no room for the cutout. */
-      addCutout: (typeId: string): boolean => {
-        const next = ops.addCutout(latest.current, typeId, config);
+      addCutout: (typeId: string, piece: PieceId = 'main'): boolean => {
+        const next = ops.addCutout(latest.current, typeId, config, piece);
+        if (!next) return false;
+        edit(() => next);
+        return true;
+      },
+      /** Returns false when the other piece has no room for it. */
+      moveCutoutToPiece: (id: string, piece: PieceId): boolean => {
+        const next = ops.moveCutoutToPiece(latest.current, id, piece);
         if (!next) return false;
         edit(() => next);
         return true;

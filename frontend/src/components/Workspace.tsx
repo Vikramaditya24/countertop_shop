@@ -3,21 +3,25 @@ import { ChevronLeft, Printer, Redo2, RotateCcw, Save, Undo2 } from 'lucide-reac
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { Job } from '../api';
-import type { DimensionKey, Material, PricingConfig, Quote, QuoteDesign } from '../domain/types';
+import type { DimensionKey, Material, PieceId, PricingConfig, Quote, QuoteDesign } from '../domain/types';
 import { getEdges } from '../geometry/layout';
-import { getCutoutProblem } from '../geometry/validation';
+import { getPieces, islandClearance, islandOverlapsCounter } from '../geometry/pieces';
+import { validateLayout } from '../geometry/validation';
 import { useAutosave } from '../hooks/useAutosave';
 import { calculateEstimate } from '../pricing/calculateEstimate';
 import { formatMoney } from '../pricing/format';
 import { useServices } from '../services/ServicesContext';
+import { withDimension } from '../state/designOperations';
+import { getDesignIssues } from '../state/designIssues';
 import { useQuoteEditor } from '../state/useQuoteEditor';
 import { CounterDrawing } from './drawing/CounterDrawing';
 import { InspectorBar } from './drawing/InspectorBar';
 import type { Selection } from './drawing/selection';
-import { CutoutsSection, PROBLEM_TEXT } from './panels/CutoutsSection';
+import { CutoutsSection } from './panels/CutoutsSection';
 import { EdgesSection } from './panels/EdgesSection';
 import { EstimatePanel } from './panels/EstimatePanel';
 import { ExtrasSection } from './panels/ExtrasSection';
+import { IslandSection } from './panels/IslandSection';
 import { MaterialSection } from './panels/MaterialSection';
 import { ShapeSection, dimensionInputId } from './panels/ShapeSection';
 import { SaveStatus } from './SaveStatus';
@@ -40,18 +44,10 @@ export function Workspace({ job, materials, config, initial }: Props) {
   // ----- derived data (all from the same design) -----
   const material = materials.find((m) => m.id === design.materialId);
   const estimate = useMemo(() => calculateEstimate(design, { config, materials }), [design, config, materials]);
-  const edgeGeometry = useMemo(() => getEdges(design.layout), [design.layout]);
-  const designIssues = useMemo(() => {
-    const issues: string[] = [];
-    for (const c of design.cutouts) {
-      const problem = getCutoutProblem(c, design.layout, design.cutouts);
-      if (problem) {
-        const name = config.cutoutTypes.find((t) => t.id === c.typeId)?.name ?? 'Cutout';
-        issues.push(`${name}: ${PROBLEM_TEXT[problem]}`);
-      }
-    }
-    return issues;
-  }, [design.cutouts, design.layout, config.cutoutTypes]);
+  const pieces = useMemo(() => getPieces(design), [design]);
+  const edgeGeometry = useMemo(() => Object.fromEntries(pieces.map((p) => [p.id, getEdges(p.layout)])) as Record<PieceId, ReturnType<typeof getEdges>>, [pieces]);
+  const designIssues = useMemo(() => getDesignIssues(design, config), [design, config]);
+  const clearance = useMemo(() => islandClearance(design), [design]);
 
   // ----- persistence -----
   const meta = useRef({
@@ -95,9 +91,19 @@ export function Workspace({ job, materials, config, initial }: Props) {
   const autosave = useAutosave({ value: saveValue, save, initiallyDirty: initial.quote === null });
 
   // ----- actions wired to the drawing -----
-  const handleDimension = useCallback((key: DimensionKey, value: number) => actions.setDimension(key, value), [actions]);
-  const focusDimension = useCallback((key: DimensionKey) => {
-    const input = document.getElementById(dimensionInputId(key)) as HTMLInputElement | null;
+  const handleDimension = useCallback((piece: PieceId, key: DimensionKey, value: number) => actions.setDimension(piece, key, value), [actions]);
+  /** A dimension is allowed when the piece stays valid and the pieces do not overlap. */
+  const isDimensionAllowed = useCallback((piece: PieceId, key: DimensionKey, value: number) => {
+    const next = withDimension(design, piece, key, value);
+    const layout = piece === 'island' ? next.island?.layout : next.layout;
+    return !!layout && validateLayout(layout).length === 0 && !islandOverlapsCounter(next);
+  }, [design]);
+  const isIslandPositionAllowed = useCallback((x: number, y: number) => {
+    if (!design.island || y < 0) return false;
+    return !islandOverlapsCounter({ ...design, island: { ...design.island, x, y } });
+  }, [design]);
+  const focusDimension = useCallback((piece: PieceId, key: DimensionKey) => {
+    const input = document.getElementById(dimensionInputId(key, piece)) as HTMLInputElement | null;
     input?.focus();
     input?.select();
   }, []);
@@ -162,29 +168,51 @@ export function Workspace({ job, materials, config, initial }: Props) {
       </div>
 
       <aside className="panel panel-config" aria-label="Configuration">
-        <ShapeSection layout={design.layout} placement={design.placement} onPlacement={actions.setPlacement} onShape={handleShape} onDimension={handleDimension} onMirrored={actions.setMirrored} />
+        <ShapeSection
+          layout={design.layout}
+          conflict={(key, value) => (islandOverlapsCounter(withDimension(design, 'main', key, value)) ? 'Would overlap the island.' : null)}
+          onShape={handleShape}
+          onDimension={(key, value) => handleDimension('main', key, value)}
+          onMirrored={actions.setMirrored}
+        />
+        <IslandSection
+          island={design.island}
+          mainLayout={design.layout}
+          clearance={clearance}
+          onAdd={actions.addIsland}
+          onRemove={() => { setSelection(null); actions.removeIsland(); }}
+          onDimension={(key, value) => handleDimension('island', key, value)}
+          onPosition={actions.setIslandPosition}
+        />
         <MaterialSection materials={materials} config={config} selectedId={design.materialId}
           onSelect={actions.setMaterial}
           wastePercent={estimate.wastePercent}
           wasteOverridden={design.wastePercentOverride !== undefined}
           onWaste={actions.setWastePercent}
         />
-        <EdgesSection
-          edges={edgeGeometry}
-          configs={design.edges}
-          config={config}
-          selection={selection}
-          onSelect={setSelection}
-          onPatch={actions.patchEdge}
-          onSetAllFinished={actions.setProfileOnExposedEdges}
-        />
+        {pieces.map((piece) => (
+          <EdgesSection
+            key={piece.id}
+            piece={piece.id}
+            title={piece.id === 'island' ? 'Island edges' : 'Edges'}
+            finishedByDefault={piece.finishedByDefault}
+            edges={edgeGeometry[piece.id]}
+            configs={piece.edges}
+            config={config}
+            selection={selection}
+            onSelect={setSelection}
+            onPatch={(edgeId, patch) => actions.patchEdge(piece.id, edgeId, patch)}
+            onSetAllFinished={(profileId) => actions.setProfileOnExposedEdges(piece.id, profileId)}
+          />
+        ))}
         <CutoutsSection
-          layout={design.layout}
+          pieces={pieces}
           cutouts={design.cutouts}
           config={config}
           selection={selection}
           onSelect={setSelection}
           onAdd={actions.addCutout}
+          onMovePiece={actions.moveCutoutToPiece}
           onPatch={(id, patch) => actions.patchCutout(id, patch)}
           onRemove={removeCutout}
         />
@@ -199,22 +227,23 @@ export function Workspace({ job, materials, config, initial }: Props) {
           <span><i className="lg lg-cutout" /> Cutout</span>
         </div>
         <CounterDrawing
-          layout={design.layout}
-          edges={design.edges}
+          pieces={pieces}
           cutouts={design.cutouts}
           config={config}
           material={material}
           selection={selection}
           onSelect={setSelection}
           onDimensionChange={handleDimension}
+          isDimensionAllowed={isDimensionAllowed}
           onFocusDimension={focusDimension}
+          onMoveIsland={actions.setIslandPosition}
+          isIslandPositionAllowed={isIslandPositionAllowed}
           onMoveCutout={(id, x, y) => actions.patchCutout(id, { x, y }, `move:${id}`)}
           onRemoveCutout={removeCutout}
         />
         <InspectorBar
           selection={selection}
-          edges={edgeGeometry}
-          edgeConfigs={design.edges}
+          pieces={pieces}
           cutouts={design.cutouts}
           config={config}
           onPatchEdge={actions.patchEdge}

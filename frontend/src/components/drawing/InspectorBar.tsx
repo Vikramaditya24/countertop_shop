@@ -1,33 +1,34 @@
 import { Trash2 } from 'lucide-react';
-import type { Cutout, EdgeConfig, PricingConfig } from '../../domain/types';
-import type { EdgeGeometry } from '../../geometry/layout';
+import type { Cutout, EdgeConfig, PieceId, PricingConfig } from '../../domain/types';
+import { getEdges } from '../../geometry/layout';
+import type { Piece } from '../../geometry/pieces';
 import { formatInches } from '../../pricing/format';
 import { EdgeControls } from '../panels/EdgeControls';
 import type { Selection } from './selection';
 
 interface Props {
   selection: Selection;
-  edges: EdgeGeometry[];
-  edgeConfigs: EdgeConfig[];
+  pieces: Piece[];
   cutouts: Cutout[];
   config: PricingConfig;
-  onPatchEdge: (edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => void;
+  onPatchEdge: (piece: PieceId, edgeId: string, patch: Partial<Omit<EdgeConfig, 'edgeId'>>) => void;
   onRemoveCutout: (id: string) => void;
 }
 
 /** Context bar under the drawing: edits whatever is selected in the drawing. */
-export function InspectorBar({ selection, edges, edgeConfigs, cutouts, config, onPatchEdge, onRemoveCutout }: Props) {
+export function InspectorBar({ selection, pieces, cutouts, config, onPatchEdge, onRemoveCutout }: Props) {
   if (selection?.kind === 'edge') {
-    const geometry = edges.find((e) => e.id === selection.id);
-    if (geometry) {
-      const cfg = edgeConfigs.find((c) => c.edgeId === geometry.id) ?? { edgeId: geometry.id, condition: geometry.wallByDefault ? 'wall' as const : 'exposed' as const, profileId: config.defaultEdgeProfileId };
+    const piece = pieces.find((p) => p.id === selection.piece);
+    const geometry = piece ? getEdges(piece.layout).find((e) => e.id === selection.id) : undefined;
+    if (piece && geometry) {
+      const cfg = piece.edges.find((c) => c.edgeId === geometry.id) ?? { edgeId: geometry.id, condition: !piece.finishedByDefault && geometry.wallByDefault ? 'wall' as const : 'exposed' as const, profileId: config.defaultEdgeProfileId };
       return (
         <div className="inspector" role="region" aria-label="Selected edge">
           <div className="inspector-title">
-            <strong>{geometry.label} edge</strong>
+            <strong>{pieces.length > 1 ? `${piece.label} · ` : ''}{geometry.label} edge</strong>
             <span className="muted">{formatInches(geometry.length)}</span>
           </div>
-          <EdgeControls edge={cfg} label={geometry.label} config={config} onChange={(patch) => onPatchEdge(geometry.id, patch)} />
+          <EdgeControls edge={cfg} label={geometry.label} config={config} onChange={(patch) => onPatchEdge(piece.id, geometry.id, patch)} />
         </div>
       );
     }

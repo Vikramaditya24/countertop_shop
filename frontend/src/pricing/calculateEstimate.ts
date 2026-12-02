@@ -18,6 +18,10 @@
  *                 (installation, template, delivery, ...)
  *   Tax           subtotal x tax rate
  *
+ * Pieces: the main counter and an optional island are priced together: their areas
+ *   add up for material/waste/fabrication/installation, and each piece's exposed
+ *   edges are charged by profile. Cutouts are priced the same on either piece.
+ *
  * Assumptions:
  *   - Area is the gross outline area; cutouts are NOT deducted (the removed
  *     stone is not resold, and fabrication still handles the full piece).
@@ -34,13 +38,14 @@ import type {
   QuoteDesign,
 } from '../domain/types';
 import { getAreaSqFt, getEdges } from '../geometry/layout';
+import { getPieces } from '../geometry/pieces';
 
 export interface PricingContext {
   config: PricingConfig;
   materials: Material[];
 }
 
-export type PricingInput = Pick<QuoteDesign, 'layout' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds' | 'wastePercentOverride'>;
+export type PricingInput = Pick<QuoteDesign, 'layout' | 'island' | 'materialId' | 'edges' | 'cutouts' | 'enabledChargeIds' | 'wastePercentOverride'>;
 
 export const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round2 = roundMoney;
@@ -49,7 +54,9 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
   const issues: string[] = [];
   const items: LineItem[] = [];
 
-  const areaSqFt = round2(getAreaSqFt(input.layout));
+  const pieces = getPieces(input);
+  const pieceAreas = pieces.map((piece) => ({ id: piece.id, label: piece.label, areaSqFt: round2(getAreaSqFt(piece.layout)) }));
+  const areaSqFt = round2(pieces.reduce((sum, piece) => sum + getAreaSqFt(piece.layout), 0));
   let wastePercent = config.wastePercent;
   if (input.wastePercentOverride !== undefined) {
     if (Number.isFinite(input.wastePercentOverride) && input.wastePercentOverride >= 0) wastePercent = input.wastePercentOverride;
@@ -61,7 +68,7 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
   // Material (supply only)
   if (material) {
     items.push(line('material', 'material', `${material.name} slab`, areaSqFt, 'sqft', material.ratePerSqFt, {
-      detail: 'Supply only. Fabrication and installation are charged separately below.',
+      detail: `${pieces.length > 1 ? `${pieceAreas.map((p) => `${p.label} ${p.areaSqFt} sq ft`).join(' + ')}. ` : ''}Supply only. Fabrication and installation are charged separately below.`,
     }));
     // Waste
     const wasteSqFt = round2((areaSqFt * wastePercent) / 100);
@@ -80,16 +87,18 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
   // Edge profiles: only exposed edges count.
   const exposedByProfile = new Map<string, { inches: number; labels: string[] }>();
   let exposedInches = 0;
-  for (const edge of getEdges(input.layout)) {
-    const chosen = input.edges.find((e) => e.edgeId === edge.id);
-    const condition = chosen?.condition ?? (edge.wallByDefault ? 'wall' : 'exposed');
-    if (condition !== 'exposed') continue;
-    const profileId = chosen?.profileId ?? config.defaultEdgeProfileId;
-    const entry = exposedByProfile.get(profileId) ?? { inches: 0, labels: [] };
-    entry.inches += edge.length;
-    entry.labels.push(edge.label);
-    exposedByProfile.set(profileId, entry);
-    exposedInches += edge.length;
+  for (const piece of pieces) {
+    for (const edge of getEdges(piece.layout)) {
+      const chosen = piece.edges.find((e) => e.edgeId === edge.id);
+      const defaultCondition = piece.finishedByDefault || !edge.wallByDefault ? 'exposed' : 'wall';
+      if ((chosen?.condition ?? defaultCondition) !== 'exposed') continue;
+      const profileId = chosen?.profileId ?? config.defaultEdgeProfileId;
+      const entry = exposedByProfile.get(profileId) ?? { inches: 0, labels: [] };
+      entry.inches += edge.length;
+      entry.labels.push(pieces.length > 1 ? `${piece.label} ${edge.label.toLowerCase()}` : edge.label);
+      exposedByProfile.set(profileId, entry);
+      exposedInches += edge.length;
+    }
   }
   for (const profile of config.edgeProfiles) {
     const entry = exposedByProfile.get(profile.id);
@@ -127,6 +136,7 @@ export function calculateEstimate(input: PricingInput, { config, materials }: Pr
   return {
     currency: config.currency,
     areaSqFt,
+    pieces: pieceAreas,
     wastePercent,
     exposedEdgeLinearFeet: round2(exposedInches / 12),
     items,

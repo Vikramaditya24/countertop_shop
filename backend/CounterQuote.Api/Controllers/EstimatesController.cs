@@ -30,6 +30,7 @@ public class EstimatesController(AppDbContext db) : ApiControllerBase
             Pricing = new PricingRef { ConfigId = config.Id, ConfigVersion = config.Version },
             LayoutIssues = check.LayoutIssues,
             CutoutProblems = check.CutoutProblems,
+            IslandProblem = check.IslandProblem,
         };
         if (check.LayoutValid)
             result.Estimate = PricingEngine.Calculate(design, config, materials);

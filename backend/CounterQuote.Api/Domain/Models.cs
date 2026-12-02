@@ -13,6 +13,17 @@ public static class Shapes
     public static readonly string[] All = [Rectangle, LShape, UShape];
 }
 
+public static class PieceIds
+{
+    public const string Main = "main";
+    public const string Island = "island";
+    public static readonly string[] All = [Main, Island];
+}
+
+/// <summary>
+/// Legacy. The frontend no longer sends a placement (an island is now a separate piece, see
+/// <see cref="IslandPiece"/>). Kept only so existing rows and clients keep working.
+/// </summary>
 public static class Placements
 {
     public const string AgainstWalls = "against-walls";
@@ -54,10 +65,12 @@ public class EdgeConfig
     public string ProfileId { get; set; } = "";
 }
 
-/// <summary>A hole positioned by its center in layout coordinates.</summary>
+/// <summary>A hole positioned by its center in the coordinates of the piece it sits on.</summary>
 public class Cutout
 {
     public string Id { get; set; } = "";
+    /// <summary>"main" or "island". Null (older quotes) means the main counter.</summary>
+    public string? Piece { get; set; }
     public string TypeId { get; set; } = "";
     public double X { get; set; }
     public double Y { get; set; }
@@ -65,10 +78,26 @@ public class Cutout
     public double Depth { get; set; }
 }
 
+/// <summary>
+/// A separate, freestanding countertop (e.g. a kitchen island) next to the main counter. Always a
+/// rectangle. X/Y place its back-left corner in the main counter's coordinates (origin = the main
+/// counter's back-left corner, y grows away from the back wall). It has its own edges and cutouts.
+/// </summary>
+public class IslandPiece
+{
+    public Layout Layout { get; set; } = new();
+    public double X { get; set; }
+    public double Y { get; set; }
+    public List<EdgeConfig> Edges { get; set; } = [];
+}
+
 /// <summary>Everything the salesperson chooses; the input to the pricing engine.</summary>
 public class QuoteDesign
 {
     public Layout Layout { get; set; } = new();
+    /// <summary>Optional separate island counter. Null means the quote has only the main counter.</summary>
+    public IslandPiece? Island { get; set; }
+    /// <summary>Legacy, see <see cref="Placements"/>. Ignored by pricing.</summary>
     public string Placement { get; set; } = Placements.AgainstWalls;
     /// <summary>Per-quote override of the config's waste %. Null means "use the default".</summary>
     public double? WastePercentOverride { get; set; }
@@ -145,10 +174,20 @@ public class LineItem
     public bool? Included { get; set; }
 }
 
+/// <summary>Area of one countertop piece. The estimate's totals cover all pieces together.</summary>
+public class PieceArea
+{
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+    public double AreaSqFt { get; set; }
+}
+
 public class Estimate
 {
     public string Currency { get; set; } = "USD";
     public double AreaSqFt { get; set; }
+    /// <summary>Per-piece areas (counter, then island if present). Estimates saved before islands have none.</summary>
+    public List<PieceArea> Pieces { get; set; } = [];
     public double WastePercent { get; set; }
     public double ExposedEdgeLinearFeet { get; set; }
     public List<LineItem> Items { get; set; } = [];
@@ -196,4 +235,6 @@ public class EstimateResult
     public Estimate? Estimate { get; set; }
     public List<LayoutIssue> LayoutIssues { get; set; } = [];
     public List<CutoutProblemItem> CutoutProblems { get; set; } = [];
+    /// <summary>"overlap" when the island covers part of the counter (a warning, like cutout problems), else null.</summary>
+    public string? IslandProblem { get; set; }
 }

@@ -26,7 +26,7 @@ export function EstimatePanel({ estimate, config, designIssues }: Props) {
         <span className="estimate-label">Estimated total</span>
         <span className="estimate-amount">{money(estimate.total)}</span>
         <span className="estimate-sub">
-          {formatNumber(estimate.areaSqFt)} sq ft · {formatNumber(estimate.exposedEdgeLinearFeet)} lin ft finished edge · incl. {formatNumber(estimate.taxRatePercent)}% tax
+          {formatNumber(estimate.areaSqFt)} sq ft{estimate.pieces.length > 1 ? ` (${estimate.pieces.map((p) => `${p.label.toLowerCase()} ${formatNumber(p.areaSqFt)}`).join(' + ')})` : ''} · {formatNumber(estimate.exposedEdgeLinearFeet)} lin ft finished edge · incl. {formatNumber(estimate.taxRatePercent)}% tax
         </span>
       </div>
 
