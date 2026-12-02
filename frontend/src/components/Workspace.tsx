@@ -167,6 +167,11 @@ export function Workspace({ job, materials, config, initial }: Props) {
         </div>
       </div>
 
+      <header className="print-header">
+        <h1>Counter quote</h1>
+        <p><strong>Customer:</strong> {customerName.trim() || 'Unnamed customer'} <span>·</span> <strong>Job:</strong> #{job.id}</p>
+      </header>
+
       <aside className="panel panel-config" aria-label="Configuration">
         <ShapeSection
           layout={design.layout}
@@ -254,6 +259,13 @@ export function Workspace({ job, materials, config, initial }: Props) {
       <aside className="panel panel-estimate" aria-label="Estimate">
         <EstimatePanel estimate={estimate} config={config} designIssues={designIssues} />
       </aside>
+
+      {design.notes.trim() && (
+        <section className="print-notes" aria-label="Quote notes">
+          <h2>Quote notes</h2>
+          <p>{design.notes}</p>
+        </section>
+      )}
     </div>
   );
 }

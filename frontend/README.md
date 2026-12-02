@@ -6,12 +6,12 @@ A countertop drawing and quoting tool. A salesperson picks a shape (rectangle, L
 
 ```bash
 npm install
-npm run dev      # http://localhost:5173, proxies /api to the backend (default http://localhost:5080)
+npm run dev      # http://localhost:5173; API proxy default http://localhost:5000
 npm test         # unit tests for geometry and pricing (vitest)
 npm run build    # typecheck + production build
 ```
 
-By default the app runs fully locally (jobs and quotes in browser storage), with no network calls. To use the backend for the catalog, jobs and quotes (persisted in SQLite, estimates calculated and validated on the server), run with `VITE_BACKEND=http npm run dev` (needs the API on port 5080; see `../backend/README.md`). `VITE_JOBS_BACKEND=http` switches only jobs, as before.
+By default the app uses the mock catalog and browser storage for jobs and quotes; it does not make API calls. To use the API-backed catalog, jobs and quotes, set `VITE_BACKEND=http` when starting Vite (the API must be running on port 5000 when launched with `dotnet run --no-launch-profile`). In PowerShell, run `$env:VITE_BACKEND = "http"` and then `npm run dev`; in bash, run `VITE_BACKEND=http npm run dev`. Docker enables API mode automatically and proxies to the API on port 5080. `VITE_JOBS_BACKEND=http` is a legacy option that switches only jobs to the API.
 
 ## What was preserved
 
@@ -32,21 +32,21 @@ services/contracts.ts  <- the only thing UI code depends on
    '- quotes:  localStorage (services/local)        or HTTP (/api/quotes)
 ```
 
-- **One geometry model.** `geometry/layout.ts` derives outline, edges, area, dimension labels and drag handles from the same `Layout` object. The drawing and the pricing engine both call it, so the drawing and the price cannot disagree.
+- **One frontend geometry model.** `geometry/layout.ts` derives outline, edges, area, dimension labels and drag handles from the same `Layout` object. The drawing and frontend pricing engine both call it. The backend has a C# port checked against frontend-generated parity fixtures.
 - **Pricing is a pure function:** `calculateEstimate(design, {config, materials}) -> Estimate` with structured line items (quantity, unit, rate, amount). No React, no I/O; covered by tests.
-- **Services:** `services/index.ts` is the single composition point. To move quotes or the catalog to the backend, implement `QuoteService` / `CatalogService` over HTTP and swap one line. Nothing in the UI touches `localStorage`, mock arrays or `fetch` directly.
+- **Services:** `services/index.ts` is the composition point. It selects mock/local or HTTP implementations for the catalog, jobs and quotes. UI components depend on service contracts rather than `localStorage`, mock arrays or `fetch` directly.
 - **Persisted `Quote`** (see `domain/types.ts`) is plain JSON: ids, job id, timestamps, layout + dimensions, material id, per-edge config, cutouts, enabled charges, a pricing config id/version reference, and the calculated estimate (line items + totals).
 - **The backend now stores quotes too** (design, edges, cutouts, estimate, pricing version) and recalculates the estimate on every save with a C# port of `calculateEstimate`/`validateLayout`. `backend/CounterQuote.Api.Tests/Parity` holds reference outputs generated from this frontend code; if you change pricing or validation rules here, regenerate it (`npx tsx backend/CounterQuote.Api.Tests/Parity/generate.ts`) and update the C# port until the backend tests pass.
 
 ## Pricing model and assumptions
 
-All rates live in **`src/services/mock/catalogData.ts`** (one file). They are invented example values, not real or industry-standard prices. Bump `version` when you change them.
+The example rates live in **`src/services/mock/catalogData.ts`** and seed the API catalog and pricing configuration on first run. In API mode, the database is the source of truth after seeding; updates go through the API. These are illustrative values, not real or industry-standard prices. Bump the pricing-config version when rates change.
 
 | Line | Calculation |
 |---|---|
-| Material | net area x material rate (supply only) |
-| Waste | net area x waste % x material rate. The % is the quote's own value, defaulting to the config's `wastePercent` (15%) |
-| Fabrication | net area x fabrication rate (includes the standard eased edge, seams, cutting) |
+| Material | gross outline area x material rate (supply only) |
+| Waste | gross outline area x waste % x material rate. The % is the quote's own value, defaulting to the config's `wastePercent` (15%) |
+| Fabrication | gross outline area x fabrication rate (includes the standard eased edge, seams, cutting) |
 | Edge profiles | finished edge length x profile rate. Wall edges are never charged. "Eased" has rate 0, shown as *Included* |
 | Cutouts | quantity x per-type rate |
 | Services | installation (per sq ft), template and delivery (flat); toggled per quote |
@@ -58,7 +58,7 @@ Other rules: area is the gross outline (cutouts are not deducted). Every shape's
 
 ## Materials
 
-Each material has a `type` (Quartz, Granite, ...), a `colorFamily` (white, beige, grey, black, brown, ...), a price, a swatch colour and a placeholder `pattern` (solid / speckled / veined). Set an optional `imageUrl` on a material to show a real slab photo instead of the placeholder. Data lives in `services/mock/catalogData.ts`; search/filter logic is in `domain/materialFilter.ts` (search matches name, type and colour; chips filter by colour family). The original five material ids/names are kept so existing jobs and saved quotes still resolve.
+Each material has a `type` (Quartz, Granite, ...), a `colorFamily` (white, beige, grey, black, brown, ...), a price, a swatch colour and a placeholder `pattern` (solid / speckled / veined). Set an optional `imageUrl` on a material to show a real slab photo instead of the placeholder. Example data lives in `services/mock/catalogData.ts`; API mode reads the persisted catalog. Search/filter logic is in `domain/materialFilter.ts` (search matches name, type and colour; chips filter by colour family). The original material ids/names are retained for existing jobs and quotes.
 
 ## Island (a second countertop piece)
 
@@ -74,6 +74,8 @@ A quote has a main counter (rectangle, L or U) and, optionally, a separate frees
 
 Waste is a quote-level, editable **estimated allowance** for cut-offs and breakage, not actual slab yield or nesting. The quote stores `wastePercentOverride` only when it differs from the config default; clearing it (Reset) goes back to the config value, so later changes to the default apply to quotes that haven't overridden it. Allowed range is 0 to 50%. The applied % is also recorded on the saved estimate (`estimate.wastePercent`).
 
+The backend validates both the configured default and any quote override against the same 0–50% range.
+
 ## Dimension and cutout rules
 
 Dimensions are inches. Minimum leg/run depth is 12 in; a U-shape must keep at least a 12 in opening; L/U legs must leave room for the notch. Invalid input is rejected with a message and the drawing/estimate keep the last valid values. Cutouts must stay 1 in inside the outline and 0.5 in apart. If a later dimension change strands a cutout, it is flagged in red and called out above the estimate rather than silently moved.
@@ -87,6 +89,12 @@ Click an edge (or use the Edges list) to set Wall/Finished and its profile. Drag
 - Seams, slab yield/nesting, backsplashes, inside-corner radii and sink-specific templates are not modelled.
 - L-shape can be mirrored; other orientations/corner configurations are not supported. One rectangular island only; no room walls or doors are modelled, so the island is placed relative to the counter.
 - Automatic cutout placement centres the first cutout on a piece, so a second large cutout may not fit until the first is moved.
-- Quotes are stored in the browser only (per-device) until a backend quote API exists. A cleared browser loses them; the job record remains.
-- Pricing rates are edited in code, not in the UI.
+- In local mode, jobs and quotes are browser-local and per-device; clearing browser storage removes them. API mode stores them in SQLite.
+- There is no in-app catalog or pricing editor. API endpoints support catalog and pricing-config updates.
+- Existing quote designs are loaded with the current catalog/config, and the workspace estimate reflects those active rates. The backend recalculates on save; saved pricing metadata records the config version used at save time.
+- Print layout uses browser print pagination. The print view includes the drawing, estimate, customer/job identity and non-empty notes; printer/browser differences may affect exact page breaks.
 - No automated UI/E2E tests; geometry and pricing have unit tests.
+
+## Printing
+
+Use the **Print** button in the quote workspace. The print view includes the counter drawing, itemized estimate, customer name, job number and any non-empty quote notes. It hides the editing controls and uses a contained SVG drawing plus break-avoidance rules for estimate rows and totals. Page breaks are handled by the browser's print engine, so review the print preview for the selected paper size and orientation.

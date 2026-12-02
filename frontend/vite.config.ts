@@ -8,7 +8,7 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
-    proxy: { '/api': process.env.API_PROXY_TARGET ?? 'http://localhost:5080' },
+    proxy: { '/api': process.env.API_PROXY_TARGET ?? 'http://localhost:5000' },
     watch: { usePolling: inDocker },
   },
 });

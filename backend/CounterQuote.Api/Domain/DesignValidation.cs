@@ -38,6 +38,7 @@ public static class DesignValidator
     public const int MaxCutouts = 200;
     public const int MaxCharges = 100;
     public const int MaxNotesLength = 5000;
+    public const double MaxWastePercent = 50;
     /// <summary>The island's position must stay within this many inches of the counter's back-left corner.</summary>
     public const double MaxIslandOffset = 600;
 
@@ -93,8 +94,8 @@ public static class DesignValidator
         // ----- scalars -----
         if (!Placements.All.Contains(design.Placement))
             check.Add("placement", $"Placement must be one of: {string.Join(", ", Placements.All)}.");
-        if (design.WastePercentOverride is double waste && (!double.IsFinite(waste) || waste < 0))
-            check.Add("wastePercentOverride", "Waste percentage must be a number that is zero or more.");
+        if (design.WastePercentOverride is double waste && (!double.IsFinite(waste) || waste < 0 || waste > MaxWastePercent))
+            check.Add("wastePercentOverride", $"Waste percentage must be between 0 and {MaxWastePercent}%.");
         if (design.Notes.Length > MaxNotesLength)
             check.Add("notes", $"Notes can be at most {MaxNotesLength} characters.");
         if (!materials.Any(m => m.Id == design.MaterialId))
@@ -232,6 +233,8 @@ public static class DesignValidator
         if (string.IsNullOrWhiteSpace(config.Label)) check.Add("label", "Label is required.");
         if (config.Currency != "USD") check.Add("currency", "Currency must be USD.");
         NonNegative(check, "wastePercent", config.WastePercent);
+        if (double.IsFinite(config.WastePercent) && config.WastePercent > MaxWastePercent)
+            check.Add("wastePercent", $"Waste percentage must be between 0 and {MaxWastePercent}%.");
         NonNegative(check, "fabricationRatePerSqFt", config.FabricationRatePerSqFt);
         NonNegative(check, "taxRatePercent", config.TaxRatePercent);
 

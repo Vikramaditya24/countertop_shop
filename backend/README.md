@@ -3,9 +3,11 @@
 ASP.NET Core 8 + EF Core (SQLite). The database lives in `DataFolder` (default `../../data/app.db`) and is migrated and seeded on startup.
 
 ```bash
-cd CounterQuote.Api && dotnet run --no-launch-profile   # http://localhost:5080/swagger
-cd .. && dotnet test                                    # CounterQuote.sln
+cd CounterQuote.Api
+dotnet run --no-launch-profile   # http://localhost:5000/swagger
 ```
+
+In a second terminal, from the `backend` directory, run `dotnet test` to execute `CounterQuote.sln`.
 
 ## What the server owns
 
@@ -48,7 +50,7 @@ A quote can have an optional `island`: `{ layout (a rectangle), x, y, edges }`, 
 
 ## Validation on save
 
-Rejected (400): invalid or incomplete layout; an invalid island (must be a valid rectangle, positioned within 600 in of the counter and not behind its back wall; its edges are checked like the counter's); a cutout whose `piece` is unknown or is `island` on a quote with no island; unknown placement (legacy field); negative waste override; unknown material, edge profile, cutout type or optional charge; edge ids not on the shape, duplicated, or with a bad condition; duplicate cutout ids or non-positive sizes; oversized lists/notes.
+Rejected (400): invalid or incomplete layout; an invalid island (must be a valid rectangle, positioned within 600 in of the counter and not behind its back wall; its edges are checked like the counter's); a cutout whose `piece` is unknown or is `island` on a quote with no island; unknown placement (legacy field); a waste default or quote override outside the 0–50% range; unknown material, edge profile, cutout type or optional charge; edge ids not on the shape, duplicated, or with a bad condition; duplicate cutout ids or non-positive sizes; oversized lists/notes.
 Not rejected: cutouts that fall outside the outline or sit too close together. The editor shows those as warnings and still saves, so the server does too; they are returned by `POST /api/estimates` as `cutoutProblems`.
 
 ## Database

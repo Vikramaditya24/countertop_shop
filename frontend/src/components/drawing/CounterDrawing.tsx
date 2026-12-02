@@ -112,6 +112,8 @@ export function CounterDrawing(props: Props) {
           className="drawing"
           width={size.width}
           height={size.height}
+          viewBox={`0 0 ${size.width} ${size.height}`}
+          preserveAspectRatio="xMidYMid meet"
           role="group"
           aria-label={`Countertop drawing${island ? ' with island' : ''}`}
           onPointerDown={(e) => {

@@ -13,6 +13,7 @@ services:
       - "5173:5173"
     environment:
       API_PROXY_TARGET: http://api:5080
+      VITE_BACKEND: http
     volumes:
       - ./frontend/src:/app/src
     depends_on:

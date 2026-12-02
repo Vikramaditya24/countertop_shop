@@ -13,13 +13,19 @@ backend/CounterQuote.Api/
   Program.cs     startup; applies migrations, adds two sample jobs
 backend/CounterQuote.Api.Tests/   xUnit tests on an in-memory SQLite database
 frontend/src/
-  api.ts         types and calls to the API
-  pages/         one file per screen
-  main.tsx       routes
-data/app.db      the database, created on first run
+  domain/        shared TypeScript design, catalog and estimate types
+  geometry/      shape geometry, dimensions and cutout validation
+  pricing/       pure frontend estimate calculation and formatting
+  state/         quote editing, undo/redo and design operations
+  services/      local, mock and HTTP persistence/catalog adapters
+  components/    workspace, drawing and configuration/estimate panels
+  pages/         jobs list, new job and quote workspace
+  api.ts         shared HTTP request helpers and job API types
+  main.tsx       app providers and routes
+data/            SQLite database in API mode; created on first API start
 ```
 
-The web app runs on port 5173 and the API on 5080. Vite sends `/api` to the API. Try API calls at http://localhost:5080/swagger.
+The web app runs on port 5173. When run with `dotnet run --no-launch-profile`, the API listens on port 5000 and Vite proxies `/api` there by default. The frontend defaults to browser-local mode; set `VITE_BACKEND=http` to use API-backed catalog, jobs and quotes. Docker sets this automatically and runs the API on port 5080. Try API calls at http://localhost:5000/swagger locally or http://localhost:5080/swagger in Docker.
 
 ## Commands
 
@@ -41,7 +47,7 @@ The database is SQLite, in `data/app.db`. To add a field:
 2. Create a migration.
    - Without Docker: stop the API (Windows locks its files while it runs), then from `backend/CounterQuote.Api` run `dotnet tool restore` and `dotnet ef migrations add <Name>`.
    - With Docker: from the project folder run `docker compose run --rm api dotnet ef migrations add <Name>`. No need to stop it.
-3. Add the field to the type in `frontend/src/api.ts`, then use it in the screen.
+3. Update the relevant frontend domain type in `frontend/src/domain/types.ts`, HTTP/API mapping or service contract as needed, then use it in the screen. `frontend/src/api.ts` mainly contains shared request helpers and job API types.
 4. Run the tests. They fail if a model change has no migration.
 5. Start the API again (`docker compose restart api` with Docker). It applies the migration and keeps saved data.
 
